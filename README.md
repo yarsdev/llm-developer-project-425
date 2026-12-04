@@ -19,8 +19,8 @@ Lockbox). Сдача — репозиторий с конфигами и раб�
 - Разное
 
 ## Установка
-
-<!-- Опишите установку: клонирование, зависимости, переменные окружения -->
+- 2 секрета в Lockbox (ydb-endpoint, ydb-database)
+- Сервисный аккаунт ai-studio-sa создан с ролями functions.functionInvoker, serverless.mcpGateways.invoker, lockbox.payloadViewer, ai.languageModels.user, ydb.editor.
 
 ```bash
 git clone https://github.com/yarsdev/llm-developer-project-425.git
