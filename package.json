@@ -1,6 +1,8 @@
 {
   "scripts": {
-    "build": "esbuild src/email_poller.ts --bundle --outfile=dist/email_poller.js --platform=node",
+    "build": "npm run build:email-poller && npm run build:ydb-tickets",
+    "build:email-poller": "esbuild src/email_poller/email_poller.ts --bundle --outfile=dist/email_poller.js --platform=node",
+    "build:ydb-tickets": "esbuild src/ydb_tickets/ydb_tickets.ts --bundle --outfile=dist/ydb_tickets.js --platform=node --external:@yandex-cloud/nodejs-sdk",
     "build:watch": "tsc --watch",
     "clean": "tsc --build --clean"
   },
@@ -11,6 +13,7 @@
   },
   "dependencies": {
     "imapflow": "^2.12.2",
-    "mailparser": "^3.15.2"
+    "mailparser": "^3.15.2",
+    "ydb-sdk": "^5.11.1"
   }
 }
