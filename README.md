@@ -28,8 +28,20 @@ cd llm-developer-project-425
 ```
 
 ## Использование
-
-<!-- Добавьте примеры запуска и запись asciinema — именно это смотрит работодатель -->
+Start up clould function
+```
+yc serverless function version create \
+  --function-name email-poller \
+  --runtime nodejs22 \
+  --entrypoint email_poller.handle \
+  --memory 256m \
+  --execution-timeout 120s \
+  --source-path email_poller.js \
+  --service-account-id <SA_ID> \
+  --environment YC_FOLDER_ID=<folder-id>,IMAP_HOST=imap.yandex.ru,IMAP_USER=helpdesk@yandex.ru,SMTP_HOST=smtp.yandex.ru,SMTP_PORT=465,SMTP_USER=helpdesk@yandex.ru,HELPDESK_MAILBOX=helpdesk@yandex.ru \
+  --secret environment-variable=IMAP_PASSWORD,name=email-credentials,key=password \
+  --secret environment-variable=SMTP_PASSWORD,name=email-credentials,key=password
+```
 
 ---
 

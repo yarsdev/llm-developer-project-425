@@ -15,7 +15,7 @@ const getAuthConfig = () => {
   };
 };
 
-async function pullUnread() {
+module.exports.handler = async function () {
   const client = new ImapFlow({
     host: "imap.yandex.ru",
     port: 993,
@@ -46,4 +46,4 @@ async function pullUnread() {
     lock.release();
   }
   await client.logout();
-}
+};
