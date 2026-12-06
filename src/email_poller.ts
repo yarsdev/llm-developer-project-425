@@ -2,8 +2,8 @@ import { ImapFlow } from "imapflow";
 import { simpleParser } from "mailparser";
 
 const getAuthConfig = () => {
-  const user = process.env.MAIL_USER;
-  const pass = process.env.MAIL_PASS;
+  const user = process.env.IMAP_USER;
+  const pass = process.env.IMAP_PASSWORD;
 
   if (!user || !pass) {
     throw new Error("Provide auth config");
@@ -15,7 +15,7 @@ const getAuthConfig = () => {
   };
 };
 
-module.exports.handler = async function () {
+const pullUnread = async () => {
   const client = new ImapFlow({
     host: "imap.yandex.ru",
     port: 993,
@@ -47,3 +47,24 @@ module.exports.handler = async function () {
   }
   await client.logout();
 };
+
+const handle = async () => {
+  try {
+    await pullUnread();
+    return { statusCode: 200, body: "ok" };
+  } catch (err: any) {
+    const info = {
+      message: err.message,
+      responseText: err.responseText,
+      serverResponseCode: err.serverResponseCode,
+      executedCommand: String(err.executedCommand ?? "").replace(
+        /"[^"]*"\s*$/,
+        '"***"',
+      ),
+    };
+    console.error("IMAP error", info);
+    return { statusCode: 500, body: JSON.stringify(info) };
+  }
+};
+
+module.exports.handle = handle;
