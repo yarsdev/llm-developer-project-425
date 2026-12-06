@@ -1,0 +1,38 @@
+{
+  "mcp": [
+    {
+      "type": "object",
+      "properties": {
+        "user_id": {
+          "type": "string",
+          "description": "Идентификатор пользователя"
+        },
+        "category": {
+          "type": "string",
+          "enum": ["bug", "docs", "feature", "access"],
+          "description": "Категория: bug | docs | feature | access"
+        },
+        "description": {
+          "type": "string",
+          "description": "текст обращения"
+        }
+      },
+      "required": ["user_id", "category", "description"]
+    },
+
+    {
+    "type": "object",
+    "properties": {
+        "user_id": {
+            "type": "string",
+            "description": "Идентификатор пользователя"
+        }
+    },
+    "required": [
+        "user_id",
+        "category",
+        "description"
+    ]
+}
+  ]
+}
