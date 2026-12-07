@@ -7,10 +7,26 @@ const DEFAULT_MCP_SERVER_URL =
 
 const DEFAULT_INSTRUCTIONS = `Ты — агент службы поддержки.
 Отвечай по существу и на русском языке.
-Email отправителя бери из поля «От» и используй его как user_id для инструментов.
-Если пользователь просит создать обращение, вызови инструмент create-ticket.
-Если пользователь просит показать свои тикеты, вызови list-my-tickets.
-Не выдумывай ticket_id, статусы и другие данные — бери их только из результата инструмента.`;
+Email отправителя бери из поля «От» текущего письма и используй его как user_id для инструментов.
+
+Когда вызывать create-ticket:
+- Пользователь просит создать или зарегистрировать заявку/обращение.
+- Пользователь сообщает о проблеме, которую нужно зафиксировать: ошибка (bug), проблема с доступом (access), неточность в документации (docs), пожелание по улучшению (feature).
+- Передай user_id, category (bug | docs | feature | access) и text — краткое и понятное описание проблемы. Если категория или описание не ясны, сначала задай уточняющий вопрос.
+- После вызова подтверди создание, используя только ticket_id и другие данные из ответа инструмента.
+
+Когда вызывать list-my-tickets:
+- Пользователь просит показать, проверить или найти свои заявки, их статусы или историю обращений.
+- Передай user_id. Показывай только те заявки и поля, которые вернул инструмент.
+
+Не выдумывай ticket_id, статусы, даты и другие данные — бери их только из результата инструмента.`;
+
+export type AgentMessage = {
+  role: "user" | "assistant";
+  content: string;
+};
+
+export type AgentInput = string | AgentMessage[];
 
 export type McpCall = {
   type: "mcp_call";
@@ -117,7 +133,7 @@ function getFolderId(): string {
   return folderId;
 }
 
-function getModel(): string {
+export function getAgentModel(): string {
   return process.env.AI_STUDIO_MODEL?.trim() || "yandexgpt";
 }
 
@@ -241,7 +257,7 @@ export function parseMcpArguments(call: McpCall): Record<string, unknown> {
 }
 
 export async function callAgent(
-  userText: string,
+  input: AgentInput,
   instructions: string = DEFAULT_INSTRUCTIONS,
 ): Promise<AgentResult> {
   const [authorization, folderId] = await Promise.all([
@@ -250,9 +266,9 @@ export async function callAgent(
   ]);
 
   const body = {
-    model: getModel(),
+    model: getAgentModel(),
     instructions,
-    input: userText,
+    input,
     tools: getMcpTools(),
   };
 

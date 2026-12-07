@@ -1,6 +1,24 @@
+import { randomUUID } from "crypto";
+import { performance } from "node:perf_hooks";
 import { ImapFlow } from "imapflow";
-import { simpleParser } from "mailparser";
-import { callAgent } from "../ai_studio/agent";
+import { simpleParser, type ParsedMail } from "mailparser";
+import {
+  callAgent,
+  getAgentModel,
+  type AgentMessage,
+  type AgentResult,
+} from "../ai_studio/agent";
+import { maskPii } from "../shared/pii";
+import {
+  attachTicketToMessages,
+  insertMessage,
+  loadRecentMessages,
+  type StoredMessage,
+} from "./messages";
+
+const HISTORY_LIMIT = 20;
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 const getAuthConfig = () => {
   const user = process.env.IMAP_USER;
@@ -15,6 +33,163 @@ const getAuthConfig = () => {
     pass,
   };
 };
+
+function getSenderEmail(mail: ParsedMail): string {
+  const address = mail.from?.value.find((entry) => entry.address)?.address;
+  if (!address?.trim()) {
+    throw new Error("Cannot determine sender email");
+  }
+  return address.trim().toLowerCase();
+}
+
+function buildUserText(mail: ParsedMail, senderEmail: string): string {
+  return [
+    `От: ${mail.from?.text ?? senderEmail}`,
+    `Тема: ${mail.subject ?? ""}`,
+    "",
+    mail.text ?? "",
+  ].join("\n");
+}
+
+function toAgentInput(
+  history: readonly StoredMessage[],
+  userText: string,
+): AgentMessage[] {
+  return [
+    ...history.map(
+      (message): AgentMessage => ({
+        role: message.role === "agent" ? "assistant" : "user",
+        content: message.text,
+      }),
+    ),
+    { role: "user", content: userText },
+  ];
+}
+
+/**
+ * MCP tool output can arrive as an object, a JSON string, or a nested
+ * protocol envelope (e.g. content: [{ text: "..." }]).
+ */
+function extractTicketId(value: unknown, depth = 0): string | undefined {
+  if (value === null || value === undefined || depth > 6) {
+    return undefined;
+  }
+
+  if (typeof value === "string") {
+    const text = value.trim();
+    if (UUID_PATTERN.test(text)) return text;
+    if (!text.startsWith("{") && !text.startsWith("[")) return undefined;
+
+    try {
+      return extractTicketId(JSON.parse(text), depth + 1);
+    } catch {
+      return undefined;
+    }
+  }
+
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const ticketId = extractTicketId(item, depth + 1);
+      if (ticketId) return ticketId;
+    }
+    return undefined;
+  }
+
+  if (typeof value !== "object") return undefined;
+
+  const record = value as Record<string, unknown>;
+  for (const key of ["ticket_id", "ticketId"]) {
+    const ticketId = record[key];
+    if (typeof ticketId === "string" && ticketId.trim() !== "") {
+      return ticketId.trim();
+    }
+  }
+
+  for (const nested of Object.values(record)) {
+    const ticketId = extractTicketId(nested, depth + 1);
+    if (ticketId) return ticketId;
+  }
+
+  return undefined;
+}
+
+function findCreatedTicketId(result: AgentResult): string | undefined {
+  for (const call of result.mcpCalls) {
+    if (call.name !== "create-ticket") continue;
+    const ticketId = extractTicketId(call.output);
+    if (ticketId) return ticketId;
+  }
+  return undefined;
+}
+
+function logAgentResult(result: AgentResult): void {
+  console.log("AI Studio text:", result.text);
+  for (const call of result.mcpCalls) {
+    console.log(
+      "mcp_call:",
+      call.name,
+      call.arguments ?? "",
+      call.output ?? "",
+    );
+  }
+  if (result.approvalRequests.length > 0) {
+    console.error(
+      "mcp_approval_request:",
+      JSON.stringify(result.approvalRequests),
+    );
+  }
+  console.log("usage:", result.usage);
+}
+
+async function processMail(mail: ParsedMail): Promise<void> {
+  const userId = getSenderEmail(mail);
+  const userText = buildUserText(mail, userId);
+
+  // History is read before the current incoming message is persisted.
+  const history = await loadRecentMessages(userId, HISTORY_LIMIT);
+  const userMessageId = randomUUID();
+
+  await insertMessage({
+    id: userMessageId,
+    userId,
+    role: "user",
+    text: maskPii(userText),
+    model: null,
+    tokensIn: 0,
+    tokensOut: 0,
+    latencyMs: 0,
+    createdAt: new Date(),
+  });
+
+  const startedAt = performance.now();
+  const result = await callAgent(toAgentInput(history, userText));
+  const latencyMs = Math.max(0, Math.round(performance.now() - startedAt));
+
+  logAgentResult(result);
+
+  const agentMessageId = randomUUID();
+  await insertMessage({
+    id: agentMessageId,
+    userId,
+    role: "agent",
+    text: maskPii(result.text),
+    model: getAgentModel(),
+    tokensIn: result.usage.inputTokens ?? 0,
+    tokensOut: result.usage.outputTokens ?? 0,
+    latencyMs,
+    createdAt: new Date(),
+  });
+
+  const ticketId = findCreatedTicketId(result);
+  if (ticketId) {
+    await attachTicketToMessages(
+      userId,
+      [userMessageId, agentMessageId],
+      ticketId,
+    );
+    console.log("attached ticket_id:", ticketId);
+  }
+}
 
 const pullUnread = async () => {
   const client = new ImapFlow({
@@ -34,49 +209,23 @@ const pullUnread = async () => {
       { seen: false },
       { uid: true, source: true },
     )) {
-      messages.push({ uid: msg.uid, source: msg.source! });
+      if (msg.source) {
+        messages.push({ uid: msg.uid, source: msg.source });
+      }
     }
 
-    // 2. Process and mark as read
+    // 2. Process and mark as read only after the whole flow succeeds
     for (const { uid, source } of messages) {
-      const mail = await simpleParser(source);
-      const userText = [
-        `От: ${mail.from?.text ?? "неизвестно"}`,
-        `Тема: ${mail.subject ?? ""}`,
-        "",
-        mail.text ?? "",
-      ].join("\n");
-
-      if (process.env.AI_STUDIO_MODEL) {
-        try {
-          const result = await callAgent(userText);
-          console.log("AI Studio text:", result.text);
-          for (const call of result.mcpCalls) {
-            console.log(
-              "mcp_call:",
-              call.name,
-              call.arguments ?? "",
-              call.output ?? "",
-            );
-          }
-          if (result.approvalRequests.length > 0) {
-            console.error(
-              "mcp_approval_request:",
-              JSON.stringify(result.approvalRequests),
-            );
-          }
-          console.log("usage:", result.usage);
-        } catch (error) {
-          console.error(
-            "AI Studio error:",
-            error instanceof Error ? error.message : String(error),
-          );
-        }
-      } else {
-        console.log(mail.from?.text, mail.subject, mail.text);
+      try {
+        const mail = await simpleParser(source);
+        await processMail(mail);
+        await client.messageFlagsAdd({ uid }, ["\\Seen"], { uid: true });
+      } catch (error) {
+        console.error(
+          `Processing error for message uid=${uid}:`,
+          error instanceof Error ? error.message : String(error),
+        );
       }
-
-      await client.messageFlagsAdd({ uid }, ["\\Seen"], { uid: true });
     }
   } finally {
     lock.release();
@@ -88,9 +237,16 @@ const handle = async () => {
   try {
     await pullUnread();
     return { statusCode: 200, body: "ok" };
-  } catch (err: any) {
+  } catch (error) {
+    const err = (error ?? {}) as {
+      message?: unknown;
+      responseText?: unknown;
+      serverResponseCode?: unknown;
+      executedCommand?: unknown;
+    };
     const info = {
-      message: err.message,
+      message:
+        typeof err.message === "string" ? err.message : String(error),
       responseText: err.responseText,
       serverResponseCode: err.serverResponseCode,
       executedCommand: String(err.executedCommand ?? "").replace(
