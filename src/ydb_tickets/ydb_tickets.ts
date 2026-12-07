@@ -1,4 +1,5 @@
 import { randomUUID } from "crypto";
+import { Metadata } from "@grpc/grpc-js";
 import {
   Driver,
   TokenAuthService,
@@ -12,7 +13,7 @@ type Action = "create-ticket" | "list-my-tickets";
 
 type Input = {
   action?: Action;
-  user_id?: string;
+  userId?: string;
   category?: string;
   text?: string;
 };
@@ -22,18 +23,103 @@ type TicketRow = {
   status: string;
   category: string;
   text: string;
-  created_at: Date | string | number;
+  createdAt: Date | string | number;
 };
+
+/**
+ * Accepts both camelCase (project style) and snake_case (MCP/API wire
+ * format) keys and returns the internal camelCase representation.
+ */
+function normalizeInput(raw: Record<string, unknown>): Input {
+  const input: Input = {};
+
+  if (raw.action === "create-ticket" || raw.action === "list-my-tickets") {
+    input.action = raw.action;
+  }
+
+  const userId =
+    typeof raw.userId === "string"
+      ? raw.userId
+      : typeof raw.user_id === "string"
+        ? raw.user_id
+        : undefined;
+  if (userId !== undefined) {
+    input.userId = userId;
+  }
+
+  if (typeof raw.category === "string") {
+    input.category = raw.category;
+  }
+
+  const text =
+    typeof raw.text === "string"
+      ? raw.text
+      : typeof raw.description === "string"
+        ? raw.description
+        : undefined;
+  if (text !== undefined) {
+    input.text = text;
+  }
+
+  return input;
+}
 
 let driverPromise: Promise<Driver> | undefined;
 
+const METADATA_TOKEN_URL =
+  "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token";
+
+/**
+ * Auth service for Yandex Cloud Functions / VMs: takes the IAM token of the
+ * function's service account from the metadata service. The token is cached
+ * until shortly before it expires.
+ */
+class MetadataTokenAuthService implements IAuthService {
+  private cached?: { token: string; expiresAt: number };
+
+  async getAuthMetadata(): Promise<Metadata> {
+    const metadata = new Metadata();
+    metadata.add("x-ydb-auth-ticket", await this.getToken());
+    return metadata;
+  }
+
+  private async getToken(): Promise<string> {
+    const now = Date.now();
+    if (this.cached && this.cached.expiresAt > now + 60_000) {
+      return this.cached.token;
+    }
+
+    const response = await fetch(METADATA_TOKEN_URL, {
+      headers: { "Metadata-Flavor": "Google" },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!response.ok) {
+      throw new Error(
+        `Failed to fetch metadata IAM token: ${response.status} ${response.statusText}`,
+      );
+    }
+
+    const data = (await response.json()) as {
+      access_token?: string;
+      expires_in?: number;
+    };
+    if (!data.access_token) {
+      throw new Error("Metadata response does not contain access_token");
+    }
+
+    const ttlMs = (data.expires_in ?? 3600) * 1000;
+    this.cached = { token: data.access_token, expiresAt: now + ttlMs };
+    return data.access_token;
+  }
+}
+
 function getAuthService(): IAuthService {
-  const token = process.env.YDB_TOKEN;
+  // YDB_TOKEN is only needed for local runs outside Yandex Cloud.
+  const token = process.env.YDB_TOKEN?.trim();
   if (token) {
     return new TokenAuthService(token);
   }
-
-  throw new Error("There is no YDB_TOKEN");
+  return new MetadataTokenAuthService();
 }
 
 async function getDriver(): Promise<Driver> {
@@ -67,36 +153,56 @@ async function getDriver(): Promise<Driver> {
 }
 
 function parseEvent(event: unknown): Input {
-  if (!event || typeof event !== "object") {
+  if (!event) {
+    return {};
+  }
+
+  // Some callers may pass the JSON payload as a raw string.
+  if (typeof event === "string") {
+    try {
+      const parsed = JSON.parse(event);
+      return parsed && typeof parsed === "object"
+        ? normalizeInput(parsed as Record<string, unknown>)
+        : {};
+    } catch {
+      return {};
+    }
+  }
+
+  if (typeof event !== "object") {
     return {};
   }
 
   const e = event as Record<string, unknown>;
 
-  // HTTP / API Gateway style: body is a JSON string.
+  // HTTP / API Gateway style: body is a (possibly base64-encoded) JSON string.
   if (typeof e.body === "string") {
+    const body =
+      e.isBase64Encoded === true
+        ? Buffer.from(e.body, "base64").toString("utf8")
+        : e.body;
     try {
-      const parsed = JSON.parse(e.body);
+      const parsed = JSON.parse(body);
       if (parsed && typeof parsed === "object") {
-        return parsed as Input;
+        return normalizeInput(parsed as Record<string, unknown>);
       }
     } catch {
       // fall through to top-level fields
     }
   }
 
-  return e as Input;
+  return normalizeInput(e);
 }
 
 function resolveAction(input: Input): Action | undefined {
   if (input.action === "create-ticket" || input.action === "list-my-tickets") {
     return input.action;
   }
-  // Fallback for cases where action is omitted.
-  if (input.user_id && input.category && input.text) {
+  // Fallback for cases where action is omitted (MCP Hub sends args directly).
+  if (input.userId && input.category && input.text) {
     return "create-ticket";
   }
-  if (input.user_id) {
+  if (input.userId) {
     return "list-my-tickets";
   }
 }
@@ -125,7 +231,7 @@ function requireString(value: unknown, field: string): string {
 }
 
 async function createTicket(input: Input) {
-  const userId = requireString(input.user_id, "user_id");
+  const userId = requireString(input.userId, "user_id");
   const category = requireString(input.category, "category");
   const text = requireString(input.text, "text");
 
@@ -170,14 +276,14 @@ async function createTicket(input: Input) {
 }
 
 async function listMyTickets(input: Input) {
-  const userId = requireString(input.user_id, "user_id");
+  const userId = requireString(input.userId, "user_id");
 
   const driver = await getDriver();
   const tickets = await driver.tableClient.withSession(async (session) => {
     const query = `
       DECLARE $user_id AS Utf8;
 
-      SELECT id, status, category, text, created_at
+      SELECT id, status, category, text, created_at AS createdAt
       FROM tickets VIEW tickets_by_user
       WHERE user_id = $user_id
       ORDER BY created_at DESC;
@@ -204,7 +310,7 @@ async function listMyTickets(input: Input) {
     status: String(ticket.status),
     category: String(ticket.category),
     text: String(ticket.text),
-    created_at: toIsoString(ticket.created_at),
+    created_at: toIsoString(ticket.createdAt),
   }));
 }
 

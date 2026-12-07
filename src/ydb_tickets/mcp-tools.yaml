@@ -1,6 +1,6 @@
 - name: create-ticket
-  description: "Создать тикет обращения"
-  input_json_schema: '{"type":"object","properties":{"action":{"type":"string","enum":["create-ticket"]},"user_id":{"type":"string","description":"Email пользователя"},"category":{"type":"string","description":"Категория: bug | docs | feature | access"},"text":{"type":"string","description":"Текст обращения"}},"required":["user_id","category","text"]}'
+  description: "Создать тикет обращения в help desk"
+  input_json_schema: '{"type":"object","properties":{"user_id":{"type":"string","description":"Идентификатор пользователя (email)"},"category":{"type":"string","enum":["bug","docs","feature","access"],"description":"Категория обращения"},"text":{"type":"string","description":"Текст обращения"}},"required":["user_id","category","text"]}'
   action:
     function_call:
       function_id: d4eue117ng3vq8not8je
@@ -8,7 +8,7 @@
 
 - name: list-my-tickets
   description: "Получить список тикетов пользователя"
-  input_json_schema: '{"type":"object","properties":{"action":{"type":"string","enum":["list-my-tickets"]},"user_id":{"type":"string","description":"Email пользователя"}},"required":["user_id"]}'
+  input_json_schema: '{"type":"object","properties":{"user_id":{"type":"string","description":"Идентификатор пользователя (email)"}},"required":["user_id"]}'
   action:
     function_call:
       function_id: d4eue117ng3vq8not8je

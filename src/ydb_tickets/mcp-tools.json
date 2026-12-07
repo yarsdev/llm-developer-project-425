@@ -5,34 +5,40 @@
       "properties": {
         "user_id": {
           "type": "string",
-          "description": "Идентификатор пользователя"
+          "description": "Идентификатор пользователя (email)"
         },
         "category": {
           "type": "string",
-          "enum": ["bug", "docs", "feature", "access"],
-          "description": "Категория: bug | docs | feature | access"
+          "enum": [
+            "bug",
+            "docs",
+            "feature",
+            "access"
+          ],
+          "description": "Категория обращения"
         },
-        "description": {
+        "text": {
           "type": "string",
-          "description": "текст обращения"
+          "description": "Текст обращения"
         }
       },
-      "required": ["user_id", "category", "description"]
-    },
-
-    {
-    "type": "object",
-    "properties": {
-        "user_id": {
-            "type": "string",
-            "description": "Идентификатор пользователя"
-        }
-    },
-    "required": [
+      "required": [
         "user_id",
         "category",
-        "description"
-    ]
-}
+        "text"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "user_id": {
+          "type": "string",
+          "description": "Идентификатор пользователя (email)"
+        }
+      },
+      "required": [
+        "user_id"
+      ]
+    }
   ]
 }

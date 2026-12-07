@@ -1,0 +1,315 @@
+const RESPONSES_URL = "https://ai.api.cloud.yandex.net/v1/responses";
+const METADATA_TOKEN_URL =
+  "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token";
+
+const DEFAULT_MCP_SERVER_URL =
+  "https://db8ac0c40o12s2dvkjqc.fi4781wp.mcpgw.serverless.yandexcloud.net/sse";
+
+const DEFAULT_INSTRUCTIONS = `Ты — агент службы поддержки.
+Отвечай по существу и на русском языке.
+Email отправителя бери из поля «От» и используй его как user_id для инструментов.
+Если пользователь просит создать обращение, вызови инструмент create-ticket.
+Если пользователь просит показать свои тикеты, вызови list-my-tickets.
+Не выдумывай ticket_id, статусы и другие данные — бери их только из результата инструмента.`;
+
+export type McpCall = {
+  type: "mcp_call";
+  id?: string;
+  serverLabel?: string;
+  name: string;
+  arguments?: string | Record<string, unknown>;
+  output?: unknown;
+};
+
+export type McpApprovalRequest = {
+  type: "mcp_approval_request";
+  approvalRequestId?: string;
+  serverLabel?: string;
+  name: string;
+  arguments?: string | Record<string, unknown>;
+};
+
+export type InputTokensDetails = {
+  cachedTokens?: number;
+  toolTokens?: number;
+};
+
+export type OutputTokensDetails = {
+  reasoningTokens?: number;
+};
+
+export type Usage = {
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+  inputTokensDetails?: InputTokensDetails;
+  outputTokensDetails?: OutputTokensDetails;
+};
+
+export type McpToolConfig = {
+  serverLabel: string;
+  serverUrl: string;
+  requireApproval: "never";
+};
+
+export type AgentResult = {
+  text: string;
+  mcpCalls: McpCall[];
+  approvalRequests: McpApprovalRequest[];
+  usage: Usage;
+  raw: Record<string, unknown>;
+};
+
+let cachedIamToken: { value: string; expiresAt: number } | undefined;
+
+async function getMetadataIamToken(): Promise<string> {
+  const now = Date.now();
+  if (cachedIamToken && cachedIamToken.expiresAt > now + 60_000) {
+    return cachedIamToken.value;
+  }
+
+  const response = await fetch(METADATA_TOKEN_URL, {
+    headers: { "Metadata-Flavor": "Google" },
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!response.ok) {
+    throw new Error(
+      `Failed to fetch metadata IAM token: ${response.status} ${response.statusText}`,
+    );
+  }
+
+  const data = (await response.json()) as {
+    access_token?: string;
+    expires_in?: number;
+  };
+  if (!data.access_token) {
+    throw new Error("Metadata response does not contain access_token");
+  }
+
+  const ttlMs = (data.expires_in ?? 3600) * 1000;
+  cachedIamToken = { value: data.access_token, expiresAt: now + ttlMs };
+  return data.access_token;
+}
+
+async function getAuthorizationHeader(): Promise<string> {
+  // Local runs: pass an IAM token explicitly.
+  const iamToken = process.env.YC_IAM_TOKEN?.trim();
+  if (iamToken) {
+    return `Bearer ${iamToken}`;
+  }
+
+  // Optional AI Studio API key (not an IAM token).
+  const apiKey = process.env.AI_STUDIO_API_KEY?.trim();
+  if (apiKey) {
+    return `Api-Key ${apiKey}`;
+  }
+
+  // Cloud Functions / VMs: IAM token of the service account from metadata.
+  return `Bearer ${await getMetadataIamToken()}`;
+}
+
+function getFolderId(): string {
+  const folderId =
+    process.env.YC_FOLDER_ID?.trim() ?? process.env.AI_STUDIO_FOLDER_ID?.trim();
+  if (!folderId) {
+    throw new Error("YC_FOLDER_ID is required for AI Studio Responses API");
+  }
+  return folderId;
+}
+
+function getModel(): string {
+  return process.env.AI_STUDIO_MODEL?.trim() || "yandexgpt";
+}
+
+export function getMcpServerUrl(): string {
+  return process.env.MCP_SERVER_URL?.trim() || DEFAULT_MCP_SERVER_URL;
+}
+
+/**
+ * MCP tool config in camelCase. The Responses API wire fields are
+ * snake_case and are produced only at the request boundary.
+ */
+export function getMcpToolConfig(): McpToolConfig {
+  return {
+    serverLabel: "ydb-tickets",
+    serverUrl: getMcpServerUrl(),
+    requireApproval: "never",
+  };
+}
+
+function toResponsesMcpTool(config: McpToolConfig) {
+  return {
+    type: "mcp" as const,
+    server_label: config.serverLabel,
+    server_url: config.serverUrl,
+    require_approval: config.requireApproval,
+  };
+}
+
+export function getMcpTools() {
+  return [toResponsesMcpTool(getMcpToolConfig())];
+}
+
+function normalizeUsage(raw: unknown): Usage {
+  const usage: Usage = {};
+  if (!raw || typeof raw !== "object") return usage;
+
+  const source = raw as Record<string, any>;
+  if (typeof source.input_tokens === "number") {
+    usage.inputTokens = source.input_tokens;
+  }
+  if (typeof source.output_tokens === "number") {
+    usage.outputTokens = source.output_tokens;
+  }
+  if (typeof source.total_tokens === "number") {
+    usage.totalTokens = source.total_tokens;
+  }
+  if (
+    source.input_tokens_details &&
+    typeof source.input_tokens_details === "object"
+  ) {
+    const details = source.input_tokens_details as Record<string, any>;
+    const normalized: InputTokensDetails = {};
+    if (typeof details.cached_tokens === "number") {
+      normalized.cachedTokens = details.cached_tokens;
+    }
+    if (typeof details.tool_tokens === "number") {
+      normalized.toolTokens = details.tool_tokens;
+    }
+    usage.inputTokensDetails = normalized;
+  }
+  if (
+    source.output_tokens_details &&
+    typeof source.output_tokens_details === "object"
+  ) {
+    const details = source.output_tokens_details as Record<string, any>;
+    const normalized: OutputTokensDetails = {};
+    if (typeof details.reasoning_tokens === "number") {
+      normalized.reasoningTokens = details.reasoning_tokens;
+    }
+    usage.outputTokensDetails = normalized;
+  }
+  return usage;
+}
+
+function normalizeMcpCall(source: Record<string, any>): McpCall {
+  return {
+    type: "mcp_call",
+    name: String(source.name ?? ""),
+    ...(typeof source.id === "string" ? { id: source.id } : {}),
+    ...(typeof source.server_label === "string"
+      ? { serverLabel: source.server_label }
+      : {}),
+    ...(typeof source.arguments === "string" ||
+    (source.arguments !== null && typeof source.arguments === "object")
+      ? { arguments: source.arguments }
+      : {}),
+    ...(source.output !== undefined ? { output: source.output } : {}),
+  };
+}
+
+function normalizeMcpApprovalRequest(
+  source: Record<string, any>,
+): McpApprovalRequest {
+  return {
+    type: "mcp_approval_request",
+    name: String(source.name ?? ""),
+    ...(typeof source.approval_request_id === "string"
+      ? { approvalRequestId: source.approval_request_id }
+      : {}),
+    ...(typeof source.server_label === "string"
+      ? { serverLabel: source.server_label }
+      : {}),
+    ...(typeof source.arguments === "string" ||
+    (source.arguments !== null && typeof source.arguments === "object")
+      ? { arguments: source.arguments }
+      : {}),
+  };
+}
+
+export function parseMcpArguments(call: McpCall): Record<string, unknown> {
+  if (!call.arguments) return {};
+  if (typeof call.arguments === "object") return call.arguments;
+  try {
+    const parsed: unknown = JSON.parse(call.arguments);
+    return parsed && typeof parsed === "object"
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function callAgent(
+  userText: string,
+  instructions: string = DEFAULT_INSTRUCTIONS,
+): Promise<AgentResult> {
+  const [authorization, folderId] = await Promise.all([
+    getAuthorizationHeader(),
+    Promise.resolve(getFolderId()),
+  ]);
+
+  const body = {
+    model: getModel(),
+    instructions,
+    input: userText,
+    tools: getMcpTools(),
+  };
+
+  const response = await fetch(RESPONSES_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: authorization,
+      "OpenAI-Project": folderId,
+    },
+    body: JSON.stringify(body),
+  });
+
+  const raw = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!response.ok) {
+    throw new Error(
+      `AI Studio Responses API ${response.status}: ${JSON.stringify(raw)}`,
+    );
+  }
+
+  const output = Array.isArray(raw.output) ? raw.output : [];
+  const mcpCalls: McpCall[] = [];
+  const approvalRequests: McpApprovalRequest[] = [];
+  const textParts: string[] = [];
+
+  for (const item of output) {
+    if (!item || typeof item !== "object") continue;
+    const outputItem = item as Record<string, any>;
+
+    if (outputItem.type === "mcp_call") {
+      mcpCalls.push(normalizeMcpCall(outputItem));
+    } else if (outputItem.type === "mcp_approval_request") {
+      approvalRequests.push(normalizeMcpApprovalRequest(outputItem));
+    } else if (outputItem.type === "message") {
+      const content = Array.isArray(outputItem.content)
+        ? outputItem.content
+        : [];
+      for (const part of content) {
+        if (
+          part &&
+          typeof part === "object" &&
+          typeof part.text === "string" &&
+          (part.type === "output_text" || part.type === "text")
+        ) {
+          textParts.push(part.text);
+        }
+      }
+    }
+  }
+
+  const usage = normalizeUsage(raw.usage);
+
+  return {
+    text: textParts.join("\n").trim(),
+    mcpCalls,
+    approvalRequests,
+    usage,
+    raw,
+  };
+}

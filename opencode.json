@@ -1,7 +1,13 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "model": "opencode/big-pickle",
-  "permission": [
-    { "action": "read", "resource": "README.md", "effect": "deny" }
+  "permissions": [
+    { "action": "read", "resource": "README.md", "effect": "deny" },
+    { "action": "read", "resource": "*README.md", "effect": "deny" },
+    { "action": "edit", "resource": "README.md", "effect": "deny" },
+    { "action": "edit", "resource": "*README.md", "effect": "deny" },
+    { "action": "shell", "resource": "yc *", "effect": "ask" },
+    { "action": "shell", "resource": "*yc *", "effect": "ask" },
+    { "action": "shell", "resource": "*README.md*", "effect": "deny" }
   ]
 }
