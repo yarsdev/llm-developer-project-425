@@ -225,6 +225,7 @@ const pullUnread = async () => {
           `Processing error for message uid=${uid}:`,
           error instanceof Error ? error.message : String(error),
         );
+        throw error;
       }
     }
   } finally {
@@ -245,8 +246,7 @@ const handle = async () => {
       executedCommand?: unknown;
     };
     const info = {
-      message:
-        typeof err.message === "string" ? err.message : String(error),
+      message: typeof err.message === "string" ? err.message : String(error),
       responseText: err.responseText,
       serverResponseCode: err.serverResponseCode,
       executedCommand: String(err.executedCommand ?? "").replace(

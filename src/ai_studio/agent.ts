@@ -133,8 +133,20 @@ function getFolderId(): string {
   return folderId;
 }
 
+/**
+ * The Responses API expects a model URI, not a bare model name. Accept both
+ * a full URI from AI_STUDIO_MODEL and a short name such as "yandexgpt".
+ */
 export function getAgentModel(): string {
-  return process.env.AI_STUDIO_MODEL?.trim() || "yandexgpt";
+  const configured = process.env.AI_STUDIO_MODEL?.trim() || "yandexgpt";
+  if (configured.includes("://")) {
+    return configured;
+  }
+
+  const modelPath = configured.includes("/")
+    ? configured
+    : `${configured}/latest`;
+  return `gpt://${getFolderId()}/${modelPath}`;
 }
 
 export function getMcpServerUrl(): string {
