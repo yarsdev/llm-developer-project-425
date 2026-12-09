@@ -294,7 +294,10 @@ export async function callAgent(
     body: JSON.stringify(body),
   });
 
-  const raw = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+  const raw = (await response.json().catch(() => ({}))) as Record<
+    string,
+    unknown
+  >;
   if (!response.ok) {
     throw new Error(
       `AI Studio Responses API ${response.status}: ${JSON.stringify(raw)}`,
