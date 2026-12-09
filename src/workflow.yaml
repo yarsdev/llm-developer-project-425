@@ -1,0 +1,164 @@
+yawl: "0.1"
+start: select_overdue
+
+steps:
+  select_overdue:
+    description: Открытые тикеты старше 24 часов из YDB
+    databaseQuery:
+      connection:
+        type: YDB
+        host: ydb.serverless.yandexcloud.net
+        port: 2135
+        database: /ru-central1/b1gtlndqqc5te68uqak1/etnfjmpfhnoabistfl95
+        ssl: true
+        iam: true
+      query: |
+        SELECT id, category, text, created_at
+        FROM tickets
+        WHERE status = 'open'
+          AND created_at < CurrentUtcTimestamp() - Interval('PT24H')
+        ORDER BY created_at;
+      mode: QUERY
+      timeout: 30s
+      retryPolicy:
+        errorListMode: INCLUDE
+        errorList:
+          - DATABASE_QUERY_UNAVAILABLE
+          - DATABASE_QUERY_CONNECTION_FAILED
+          - DATABASE_QUERY_DEADLOCK
+        retryCount: 3
+        initialDelay: 2s
+        backoffRate: 2.0
+        maxDelay: 20s
+      output: '\({"tickets": .ResultSets[0]})'
+      next: check_non_empty
+
+  check_non_empty:
+    description: Нет просроченных — завершаемся без вызовов LLM и почты
+    switch:
+      choices:
+        - condition: '.tickets | length > 0'
+          next: build_digest
+        - condition: 'true'
+          next: nothing_overdue
+
+  build_digest:
+    description: Дайджест для оператора (Agent Atelier)
+    aiStudioAgent:
+      promptTemplateId: 'fvt6de5gbg5tvdn1ckcv'
+      message: '\("Сформируй дайджест для оператора Help Desk. Ниже JSON открытых тикетов, ожидающих ответа больше 24 часов. Сгруппируй обращения по категориям, укажи общее количество, выдели самые старые и по каждому тикету дай одну строку: id, категория, краткая суть. Ничего не придумывай, используй только данные тикетов. Тикеты: " + (.tickets | tostring | .[0:6000]))'
+      autoApprove: true
+      timeout: 60s
+      retryPolicy:
+        errorListMode: INCLUDE
+        errorList:
+          - TIMEOUT
+          - STEP_TIMEOUT
+          - STEP_QUOTA_EXCEEDED
+          - STEP_INTERNAL
+        retryCount: 2
+        initialDelay: 3s
+        backoffRate: 2.0
+        maxDelay: 20s
+      output: '\({"digest": .Result})'
+      next: mark_escalated
+
+  mark_escalated:
+    description: Пометить просроченные тикеты как escalated (то же условие, что в SELECT)
+    databaseQuery:
+      connection:
+        type: YDB
+        host: ydb.serverless.yandexcloud.net
+        port: 2135
+        database: /ru-central1/b1gtlndqqc5te68uqak1/etnfjmpfhnoabistfl95
+        ssl: true
+        iam: true
+      query: |
+        UPDATE tickets
+        SET status = 'escalated', updated_at = CurrentUtcTimestamp()
+        WHERE status = 'open'
+          AND created_at < CurrentUtcTimestamp() - Interval('PT24H');
+      mode: EXEC
+      timeout: 30s
+      retryPolicy:
+        errorListMode: INCLUDE
+        errorList:
+          - DATABASE_QUERY_UNAVAILABLE
+          - DATABASE_QUERY_CONNECTION_FAILED
+          - DATABASE_QUERY_DEADLOCK
+        retryCount: 3
+        initialDelay: 2s
+        backoffRate: 2.0
+        maxDelay: 20s
+      output: '\({"mark_result": .})'
+      next: send_digest
+
+  send_digest:
+    description: Отправка дайджеста через Cloud Function email-sender
+    httpCall:
+      method: POST
+      url: 'https://functions.yandexcloud.net/d4eq0i6hhps5mj8gmf7t'
+      headers:
+        Content-Type: application/json
+      useServiceAccount: true
+      body: '\({"subject": ("Help Desk: " + (.tickets | length | tostring) + " просроченных тикетов"), "text": (.digest | tostring)})'
+      timeout: 30s
+      retryPolicy:
+        errorListMode: INCLUDE
+        errorList:
+          - HTTP_CALL_429
+          - HTTP_CALL_502
+          - HTTP_CALL_503
+          - HTTP_CALL_504
+          - TIMEOUT
+        retryCount: 3
+        initialDelay: 5s
+        backoffRate: 2.0
+        maxDelay: 60s
+      output: '\({"email_result": .})'
+      catch:
+        - errorList:
+            - ALL
+          output: '\({"email_error": .})'
+          next: revert_escalated
+      next: done
+
+  revert_escalated:
+    description: Вернуть статус open, если письмо не ушло после всех ретраев
+    databaseQuery:
+      connection:
+        type: YDB
+        host: ydb.serverless.yandexcloud.net
+        port: 2135
+        database: /ru-central1/b1gtlndqqc5te68uqak1/etnfjmpfhnoabistfl95
+        ssl: true
+        iam: true
+      query: >-
+        \("UPDATE tickets SET status = 'open', updated_at = CurrentUtcTimestamp() WHERE id IN (" + (.tickets | map("'" + .id + "'") | join(", ")) + ") AND status = 'escalated';")
+      mode: EXEC
+      timeout: 30s
+      retryPolicy:
+        errorListMode: INCLUDE
+        errorList:
+          - DATABASE_QUERY_UNAVAILABLE
+          - DATABASE_QUERY_CONNECTION_FAILED
+          - DATABASE_QUERY_DEADLOCK
+        retryCount: 3
+        initialDelay: 2s
+        backoffRate: 2.0
+        maxDelay: 20s
+      output: '\({"revert_result": .})'
+      next: failed
+
+  nothing_overdue:
+    description: Просроченных тикетов нет
+    success: {}
+
+  done:
+    description: Дайджест отправлен, тикеты помечены escalated
+    success: {}
+
+  failed:
+    description: Дайджест не отправлен; статусы возвращены в open
+    fail:
+      errorMessage: "Не удалось отправить дайджест оператору через email-sender"

@@ -1,21 +1,24 @@
 {
   "scripts": {
-    "build": "npm run build:email-poller && npm run build:ydb-tickets",
+    "build": "npm run build:email-poller && npm run build:ydb-tickets && npm run build:email-sender",
     "build:email-poller": "esbuild src/email_poller/email_poller.ts --bundle --outfile=dist/email_poller.js --platform=node --external:@yandex-cloud/nodejs-sdk",
     "build:ydb-tickets": "esbuild src/ydb_tickets/ydb_tickets.ts --bundle --outfile=dist/ydb_tickets.js --platform=node --external:@yandex-cloud/nodejs-sdk",
     "build:ai-studio-smoke": "esbuild src/ai_studio/smoke.ts --bundle --outfile=dist/ai_studio_smoke.js --platform=node",
     "smoke:ai-studio": "npm run build:ai-studio-smoke && node dist/ai_studio_smoke.js",
     "build:watch": "tsc --watch",
-    "clean": "tsc --build --clean"
+    "clean": "tsc --build --clean",
+    "build:email-sender": "esbuild src/email_sender/email_sender.ts --bundle --outfile=dist/email_sender.js --platform=node"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
+    "@types/nodemailer": "^7.0.5",
     "esbuild": "^0.28.2",
     "typescript": "^7.0.2"
   },
   "dependencies": {
     "imapflow": "^2.12.2",
     "mailparser": "^3.15.2",
+    "nodemailer": "^7.0.13",
     "ydb-sdk": "^5.11.1"
   }
 }
