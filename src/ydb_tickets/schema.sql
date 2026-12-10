@@ -1,5 +1,11 @@
--- DROP'ы в начале — пере-инициализация схемы (данные теряются; для учебного проекта ок).
+-- Схема YDB для Help Desk: тикеты + история сообщений.
+-- Запуск (у `yc ydb` НЕТ подкоманды yql execute):
+--   - UI: Yandex Cloud console → YDB → help-desk-db → Query;
+--   - либо локально: python scripts/init_schema.py src/ydb_tickets/schema.sql
+--
+-- DROP'ы в начале — пере-инициализация схемы (данные теряются; для учебного проекта это ок).
 -- Если таблицы уже созданы и данные нужны — закомментируйте DROP-блок.
+
 DROP TABLE IF EXISTS messages;
 DROP TABLE IF EXISTS tickets;
 
@@ -12,11 +18,13 @@ CREATE TABLE tickets (
   created_at   Timestamp,
   updated_at   Timestamp,
   PRIMARY KEY (id),
-  INDEX tickets_by_user GLOBAL ON (user_id)   -- вторичный индекс для «мои заявки»
+  INDEX tickets_by_user GLOBAL ON (user_id)
 );
 
 -- История переписки ведётся ПОЛЬЗОВАТЕЛЕМ (PK по user_id), а не тикетом:
 -- почтовый диалог начинается до создания тикета (вопрос → RAG-ответ → «создай тикет»).
+-- Пишет её email-poller (не LLM): только он знает model, usage и latency.
+-- ticket_id — Nullable: проставляется poller'ом, если в том же цикле агент вызвал create-ticket.
 CREATE TABLE messages (
   id           Utf8,        -- UUID
   user_id      Utf8,        -- email отправителя / TG chat id
