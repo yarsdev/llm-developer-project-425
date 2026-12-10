@@ -21,6 +21,9 @@ Email отправителя бери из поля «От» текущего п
 
 Не выдумывай ticket_id, статусы, даты и другие данные — бери их только из результата инструмента.`;
 
+const KNOWLEDGE_BASE_INSTRUCTIONS = `Если вопрос касается IT-поддержки, регламентов или внутренних инструкций, сначала ищи ответ в подключённой базе знаний (file_search).
+Отвечай строго по найденным фрагментам. Если в базе знаний нет ответа, скажи об этом и предложи создать тикет.`;
+
 export type AgentMessage = {
   role: "user" | "assistant";
   content: string;
@@ -66,6 +69,11 @@ export type McpToolConfig = {
   serverLabel: string;
   serverUrl: string;
   requireApproval: "never";
+};
+
+export type FileSearchToolConfig = {
+  vectorStoreIds: string[];
+  maxNumResults: number;
 };
 
 export type AgentResult = {
@@ -178,6 +186,52 @@ export function getMcpTools() {
   return [toResponsesMcpTool(getMcpToolConfig())];
 }
 
+/**
+ * Vector Store IDs for the `file_search` tool. Several IDs may be passed
+ * comma-separated. An empty value disables the tool, which keeps local runs
+ * and deployments without a knowledge base working unchanged.
+ */
+export function getFileSearchIndexIds(): string[] {
+  const raw = process.env.AI_STUDIO_SEARCH_INDEX_ID?.trim();
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((value) => value.trim())
+    .filter((value) => value.length > 0);
+}
+
+export function getFileSearchToolConfig(): FileSearchToolConfig | undefined {
+  const vectorStoreIds = getFileSearchIndexIds();
+  if (vectorStoreIds.length === 0) return undefined;
+
+  const configured = Number(
+    process.env.AI_STUDIO_FILE_SEARCH_MAX_RESULTS ?? "3",
+  );
+  const maxNumResults =
+    Number.isFinite(configured) && configured > 0
+      ? Math.floor(configured)
+      : 3;
+
+  return { vectorStoreIds, maxNumResults };
+}
+
+function toResponsesFileSearchTool(config: FileSearchToolConfig) {
+  return {
+    type: "file_search" as const,
+    vector_store_ids: config.vectorStoreIds,
+    max_num_results: config.maxNumResults,
+  };
+}
+
+export function getFileSearchTools() {
+  const config = getFileSearchToolConfig();
+  return config ? [toResponsesFileSearchTool(config)] : [];
+}
+
+export function getAgentTools() {
+  return [...getMcpTools(), ...getFileSearchTools()];
+}
+
 function normalizeUsage(raw: unknown): Usage {
   const usage: Usage = {};
   if (!raw || typeof raw !== "object") return usage;
@@ -277,11 +331,16 @@ export async function callAgent(
     Promise.resolve(getFolderId()),
   ]);
 
+  const effectiveInstructions =
+    getFileSearchIndexIds().length > 0
+      ? `${instructions}\n${KNOWLEDGE_BASE_INSTRUCTIONS}`
+      : instructions;
+
   const body = {
     model: getAgentModel(),
-    instructions,
+    instructions: effectiveInstructions,
     input,
-    tools: getMcpTools(),
+    tools: getAgentTools(),
   };
 
   const response = await fetch(RESPONSES_URL, {

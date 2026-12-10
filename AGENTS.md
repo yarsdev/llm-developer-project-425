@@ -195,6 +195,18 @@ Error seen when this is wrong:
 Invalid model URI: yandexgpt
 ```
 
+## AI Studio file_search (knowledge base)
+
+The poller's inline agent (`callAgent`) connects the knowledge base through the Responses API `file_search` tool. No UI step is required.
+
+- Env: `AI_STUDIO_SEARCH_INDEX_ID` — one or more Vector Store IDs, comma-separated; unset disables the tool.
+- Optional: `AI_STUDIO_FILE_SEARCH_MAX_RESULTS` (default `3`).
+- Wire format: `{"type":"file_search","vector_store_ids":[...],"max_num_results":3}` in the same `tools` array as the MCP tool.
+- When the index is set, `callAgent` appends knowledge-base instructions: search first, answer only from the found fragments, otherwise offer to create a ticket.
+- Index `help-desk-kb` → `fvtt9b92s405kdgaqir0` (IT regulations).
+- File Search responses contain `file_search_call` output items; `npm run smoke:ai-studio` asserts one is present.
+- `src/workflow.yaml` and the saved config `help-desk-v2` do not use this tool.
+
 ## MCP and ydb-tickets contract
 
 MCP Hub passes tool arguments directly as the event, without `{"tool": ...}`. Therefore `ydb_tickets.ts` infers the action by keys:
@@ -291,6 +303,12 @@ AI Studio Responses API configuration used by the workflow:
 help-desk-v2  fvt6de5gbg5tvdn1ckcv
 ```
 
+Vector store used by the poller's `file_search` tool:
+
+```text
+help-desk-kb  fvtt9b92s405kdgaqir0
+```
+
 Lockbox secrets:
 
 ```text
@@ -341,3 +359,5 @@ If logging CLI fails with `failed to find LogGroup with name "default"` or `Unav
 - `email-sender` is deployed (`email_sender.handle`, nodejs22) with `OPERATOR_EMAIL` and SMTP credentials.
 - The `promptTemplateId` mechanism was verified against the live API: a configuration created via `POST /assistants/v1/assistants` resolved successfully as `prompt.id` in `POST /v1/responses`; the temporary configuration was deleted afterward.
 - A text-agent ID from Agent Atelier does **not** resolve and fails the `build_digest` step with `404 assistant with id <...> not found`.
+- `file_search` was verified live with `help-desk-kb`: the response contains `file_search_call` and `file_citation` annotations; combining MCP and `file_search` in one `tools` array works.
+- `npm run smoke:ai-studio` passes with `AI_STUDIO_SEARCH_INDEX_ID` set and asserts a `file_search_call` in the output.
