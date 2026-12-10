@@ -8,6 +8,7 @@ Help-desk agent on Yandex Cloud:
 - YDB for tickets and conversation telemetry.
 - AI Studio Responses API with MCP tools.
 - Email poller reads IMAP and writes history/telemetry directly to YDB.
+- Yandex Workflows escalates overdue tickets and emails the operator a digest via the `email-sender` function.
 
 ## Layout
 
@@ -18,6 +19,9 @@ Help-desk agent on Yandex Cloud:
 - `src/ydb_tickets/ydb_tickets.ts` — Cloud Function with `create-ticket` / `list-my-tickets`.
 - `src/ydb_tickets/schema.sql` — YDB schema.
 - `src/ydb_tickets/mcp-tools.yaml` — MCP tool definitions.
+- `src/ydb_tickets/WORKFLOW.md` — deploy/update/cron commands for the workflow.
+- `src/email_sender/email_sender.ts` — Cloud Function that emails the operator digest (nodemailer).
+- `src/workflow.yaml` — Yandex Workflows (YaWL 0.1) auto-escalation spec.
 - `src/shared/ydb.ts` — shared YDB driver and metadata auth.
 - `src/shared/pii.ts` — shared PII masking.
 
@@ -28,10 +32,11 @@ npx tsc --noEmit
 npm run build
 npm run build:email-poller
 npm run build:ydb-tickets
+npm run build:email-sender
 npm run smoke:ai-studio
 ```
 
-`dist/` is ignored. Build output is bundled with esbuild. Both Cloud Function bundles use:
+`npm run build` builds all three functions. `dist/` is ignored. Build output is bundled with esbuild. The poller and ydb-tickets bundles use:
 
 ```bash
 --external:@yandex-cloud/nodejs-sdk
@@ -96,6 +101,84 @@ Processing error for message uid=...
 ```
 
 Messages are not marked seen after failures, so they will be retried.
+
+## Escalation workflow
+
+`src/workflow.yaml` is a Yandex Workflows (YaWL 0.1) spec that runs daily and escalates overdue tickets.
+
+Graph:
+
+```text
+select_overdue (databaseQuery, QUERY)
+  -> check_non_empty (switch)
+       -> build_digest (aiStudioAgent)
+            -> mark_escalated (databaseQuery, EXEC)
+                 -> send_digest (httpCall -> email-sender)
+                      -> done (success)
+                      catch ALL -> revert_escalated (EXEC) -> failed
+       -> nothing_overdue (success)
+```
+
+- `select_overdue`: `status = 'open'` and `created_at < CurrentUtcTimestamp() - Interval('PT24H')`, no `LIMIT`.
+- `mark_escalated`: `UPDATE ... SET status = 'escalated'` with the same WHERE, so SELECT and UPDATE act on the same set of tickets.
+- `send_digest`: POST to the `email-sender` function with `{subject, text}` and `useServiceAccount: true`. The recipient is not in the body.
+- `revert_escalated`: if the email fails after all retries, sets `status = 'open'` for ids from `.tickets` (`AND status = 'escalated'`), then fails the run.
+- `switch` has no `default`; the catch-all is `condition: 'true'`.
+
+YaWL 0.1 specifics:
+
+- Step types are camelCase: `databaseQuery`, `aiStudioAgent`, `httpCall`, `switch`, `success`, `fail`.
+- `next` lives inside each step.
+- Templates are jq with `\( ... )`, not `${...}` and not `{{ ... }}` (the latter is YaWL 0.2, used by the console-generated `workflow-intention-pipelines`).
+- Deploy with `--yaml-spec`, not `--file` / deploy-revision.
+- Output shapes: `databaseQuery` QUERY → `.ResultSets[0]`, `aiStudioAgent` → `.Result`.
+- The schedule is not part of the spec: pass `--schedule-cron-expression "0 9 * * ? *" --schedule-timezone Europe/Moscow` to create/update.
+- Deploy/update commands: `src/ydb_tickets/WORKFLOW.md`.
+
+## Email sender function
+
+`src/email_sender/email_sender.ts` — Node.js Cloud Function (`email_sender.handle`) that sends the digest via SMTP with nodemailer.
+
+- Build: `npm run build:email-sender` → `dist/email_sender.js`.
+- Env: `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_FROM`, `SMTP_PASSWORD` (Lockbox `email-credentials`, key `password`), `OPERATOR_EMAIL`.
+- The recipient is read only from `OPERATOR_EMAIL`; `to` in the request body is ignored.
+- Responses: `400` — missing `subject`/`text`; `500` — missing env; `502` — SMTP/network error (retried by the workflow).
+- Logs contain only `messageId`, not the recipient. The operator address is not committed.
+
+## Responses API configuration (`promptTemplateId`)
+
+`aiStudioAgent.promptTemplateId` is the ID of a saved Responses API configuration (an `assistant` in the API), **not** the ID of a text agent in Agent Atelier. A text-agent ID passes YAML validation but fails at runtime:
+
+```text
+post "https://ai.api.cloud.yandex.net/v1/responses": 404 Not Found
+"assistant with id <...> not found"
+```
+
+The digest configuration is `help-desk-v2` → `fvt6de5gbg5tvdn1ckcv` (model `gpt://<YC_FOLDER_ID>/deepseek-v4.1-flash/latest`). The step's `message` carries the ticket JSON; model and instruction live in the configuration.
+
+If the configuration must be recreated, open AI Studio → Responses API → Configurations, or create it via API:
+
+```bash
+curl -s -X POST https://rest-assistant.api.cloud.yandex.net/assistants/v1/assistants \
+  -H "Authorization: Bearer $(yc iam create-token)" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "folderId": "<folder>",
+    "name": "help-desk-digest",
+    "modelUri": "gpt://<folder>/yandexgpt/latest",
+    "instruction": "...",
+    "expiration_config": {"expiration_policy": "SINCE_LAST_ACTIVE", "ttl_days": "365"}
+  }'
+```
+
+The returned `id` is the `promptTemplateId`. Verify it before deploying:
+
+```bash
+curl -s https://ai.api.cloud.yandex.net/v1/responses \
+  -H "Authorization: Bearer $(yc iam create-token)" \
+  -H "Content-Type: application/json" \
+  -d '{"prompt":{"id":"<id>"},"input":"ping"}'
+```
 
 ## AI Studio model URI
 
@@ -178,6 +261,14 @@ Functions:
 ```text
 email-poller  d4e2vcc3o3ap903r3tpe
 ydb-tickets   d4eue117ng3vq8not8je
+email-sender  d4eq0i6hhps5mj8gmf7t
+```
+
+Workflows:
+
+```text
+daily-escalation              dfqudi7gsi09jic25qc4  (src/workflow.yaml)
+workflow-intention-pipelines  dfq9rom9shfk0rd16f83  (YaWL 0.2, console-generated)
 ```
 
 `email-poller` service account:
@@ -186,21 +277,46 @@ ydb-tickets   d4eue117ng3vq8not8je
 ajembh986q7uon6i3hj9
 ```
 
+Workflow service account:
+
+```text
+help-desk-workflow  ajeumqfanc3ntif81l6t
+```
+
+It needs `serverless.workflows.executor`, `ydb.editor`, `ai.languageModels.user`, `ai.assistants.editor`, and `functions.functionInvoker` (for `httpCall` with `useServiceAccount: true`).
+
+AI Studio Responses API configuration used by the workflow:
+
+```text
+help-desk-v2  fvt6de5gbg5tvdn1ckcv
+```
+
 Lockbox secrets:
 
 ```text
-ydb-endpoint  (key: value)
-ydb-database  (key: value)
+ydb-endpoint       (key: value)
+ydb-database       (key: value)
+email-credentials  (key: password) — SMTP_PASSWORD for email-sender
 ```
 
-Both functions need the YDB secrets mapped to `YDB_ENDPOINT` and `YDB_DATABASE`. The poller also needs `YC_FOLDER_ID` and IMAP credentials. Secret IDs and values must not be committed.
+The poller and `ydb-tickets` need the YDB secrets mapped to `YDB_ENDPOINT` and `YDB_DATABASE`. The poller also needs `YC_FOLDER_ID` and IMAP credentials. `email-sender` needs SMTP credentials and `OPERATOR_EMAIL`. Secret IDs and values must not be committed.
 
 ## Useful cloud checks
 
 ```bash
 yc serverless function list
 yc serverless function version list --function-name email-poller --format json
+yc serverless function version list --function-name email-sender --format json
 yc serverless function invoke --name email-poller --format json
+yc serverless workflow list
+yc serverless workflow get --name daily-escalation --format json
+yc serverless workflow execution list --workflow-name daily-escalation
+```
+
+Start a workflow run manually:
+
+```bash
+yc serverless workflow execution start --workflow-name daily-escalation --input '{}'
 ```
 
 Direct invocation of `ydb-tickets`:
@@ -216,8 +332,12 @@ If logging CLI fails with `failed to find LogGroup with name "default"` or `Unav
 ## Verification done
 
 - `npx tsc --noEmit` passes.
-- `npm run build` passes.
+- `npm run build` passes and builds `dist/email_poller.js`, `dist/ydb_tickets.js`, `dist/email_sender.js`.
 - `ydb-tickets` was verified live:
   - `create-ticket` returned the expected `ticket_id` / `created_at`;
   - `list-my-tickets` returned the created ticket with the exact contract fields;
   - the test ticket was deleted afterward.
+- `daily-escalation` is deployed with the YaWL 0.1 spec from `src/workflow.yaml`.
+- `email-sender` is deployed (`email_sender.handle`, nodejs22) with `OPERATOR_EMAIL` and SMTP credentials.
+- The `promptTemplateId` mechanism was verified against the live API: a configuration created via `POST /assistants/v1/assistants` resolved successfully as `prompt.id` in `POST /v1/responses`; the temporary configuration was deleted afterward.
+- A text-agent ID from Agent Atelier does **not** resolve and fails the `build_digest` step with `404 assistant with id <...> not found`.
