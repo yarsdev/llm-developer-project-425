@@ -1,6 +1,9 @@
 {
   "scripts": {
     "build": "npm run build:email-poller && npm run build:ydb-tickets && npm run build:email-sender",
+    "test": "npm run test:typecheck && npm run test:build && node --test \"dist/tests/**/*.test.js\"",
+    "test:typecheck": "tsc -p tsconfig.test.json",
+    "test:build": "rm -rf dist/tests && esbuild \"tests/**/*.test.ts\" --bundle --platform=node --outbase=tests --outdir=dist/tests --external:@yandex-cloud/nodejs-sdk",
     "build:email-poller": "esbuild src/email_poller/email_poller.ts --bundle --outfile=dist/email_poller.js --platform=node --external:@yandex-cloud/nodejs-sdk",
     "build:ydb-tickets": "esbuild src/ydb_tickets/ydb_tickets.ts --bundle --outfile=dist/ydb_tickets.js --platform=node --external:@yandex-cloud/nodejs-sdk",
     "build:ai-studio-smoke": "esbuild src/ai_studio/smoke.ts --bundle --outfile=dist/ai_studio_smoke.js --platform=node",
@@ -10,7 +13,7 @@
     "build:email-sender": "esbuild src/email_sender/email_sender.ts --bundle --outfile=dist/email_sender.js --platform=node"
   },
   "devDependencies": {
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "@types/nodemailer": "^7.0.5",
     "esbuild": "^0.28.2",
     "typescript": "^7.0.2"
