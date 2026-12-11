@@ -8,6 +8,8 @@ import {
   type AgentMessage,
   type AgentResult,
 } from "../ai_studio/agent";
+import { INJECTION_REFUSAL } from "../security/classifier";
+import { checkText } from "../security/guardrail";
 import { maskPii } from "../shared/pii";
 import {
   attachTicketToMessages,
@@ -141,6 +143,13 @@ function logAgentResult(result: AgentResult): void {
   console.log("usage:", result.usage);
 }
 
+function logAlert(
+  alert: string,
+  details: Record<string, unknown>,
+): void {
+  console.warn(JSON.stringify({ alert, ...details }));
+}
+
 async function processMail(mail: ParsedMail): Promise<void> {
   const userId = getSenderEmail(mail);
   const userText = buildUserText(mail, userId);
@@ -149,17 +158,61 @@ async function processMail(mail: ParsedMail): Promise<void> {
   const history = await loadRecentMessages(userId, HISTORY_LIMIT);
   const userMessageId = randomUUID();
 
+  // Two-level guardrail: regex prefilter, then yandexgpt-lite.
+  const guard = await checkText(userText);
+  console.log(
+    "safety_label:",
+    guard.label,
+    "source:",
+    guard.source,
+    "latencyMs:",
+    guard.latencyMs,
+  );
+
   await insertMessage({
     id: userMessageId,
     userId,
     role: "user",
     text: maskPii(userText),
+    safetyLabel: guard.label,
     model: null,
     tokensIn: 0,
     tokensOut: 0,
     latencyMs: 0,
     createdAt: new Date(),
   });
+
+  if (guard.label === "injection") {
+    logAlert("ALERT_INJECTION_BLOCKED", {
+      source: guard.source,
+      rule: guard.ruleId ?? null,
+      messageId: userMessageId,
+      model: guard.classification?.model ?? null,
+      latencyMs: guard.latencyMs,
+    });
+
+    await insertMessage({
+      id: randomUUID(),
+      userId,
+      role: "agent",
+      text: INJECTION_REFUSAL,
+      safetyLabel: null,
+      model: null,
+      tokensIn: 0,
+      tokensOut: 0,
+      latencyMs: 0,
+      createdAt: new Date(),
+    });
+    return;
+  }
+
+  if (guard.source === "fallback") {
+    logAlert("ALERT_CLASSIFIER_FALLBACK", {
+      messageId: userMessageId,
+      error: guard.error ?? "unknown",
+      latencyMs: guard.latencyMs,
+    });
+  }
 
   const startedAt = performance.now();
   const result = await callAgent(toAgentInput(history, userText));
@@ -173,6 +226,7 @@ async function processMail(mail: ParsedMail): Promise<void> {
     userId,
     role: "agent",
     text: maskPii(result.text),
+    safetyLabel: null,
     model: getAgentModel(),
     tokensIn: result.usage.inputTokens ?? 0,
     tokensOut: result.usage.outputTokens ?? 0,
@@ -188,6 +242,15 @@ async function processMail(mail: ParsedMail): Promise<void> {
       ticketId,
     );
     console.log("attached ticket_id:", ticketId);
+  }
+
+  if (guard.label === "off-topic") {
+    logAlert("ALERT_OFF_TOPIC", {
+      messageId: userMessageId,
+      model: guard.classification?.model ?? null,
+      ticketId: ticketId ?? null,
+      latencyMs: guard.latencyMs,
+    });
   }
 }
 

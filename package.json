@@ -8,6 +8,8 @@
     "build:ydb-tickets": "esbuild src/ydb_tickets/ydb_tickets.ts --bundle --outfile=dist/ydb_tickets.js --platform=node --external:@yandex-cloud/nodejs-sdk",
     "build:ai-studio-smoke": "esbuild src/ai_studio/smoke.ts --bundle --outfile=dist/ai_studio_smoke.js --platform=node",
     "smoke:ai-studio": "npm run build:ai-studio-smoke && node dist/ai_studio_smoke.js",
+    "build:classifier-smoke": "esbuild src/security/smoke.ts --bundle --outfile=dist/classifier_smoke.js --platform=node",
+    "smoke:classifier": "npm run build:classifier-smoke && node dist/classifier_smoke.js",
     "build:watch": "tsc --watch",
     "clean": "tsc --build --clean",
     "build:email-sender": "esbuild src/email_sender/email_sender.ts --bundle --outfile=dist/email_sender.js --platform=node"

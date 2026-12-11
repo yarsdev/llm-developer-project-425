@@ -16,6 +16,10 @@ Help-desk agent on Yandex Cloud:
 - `src/email_poller/messages.ts` — direct YDB reads/writes for `messages`.
 - `src/ai_studio/agent.ts` — Responses API client, MCP config, agent instructions.
 - `src/ai_studio/smoke.ts` — AI Studio smoke test.
+- `src/security/prefilter.ts` — regex prefilter for explicit injection/SQL attacks.
+- `src/security/guardrail.ts` — two-level `checkText`: prefilter then classifier, fail-open.
+- `src/security/classifier.ts` — few-shot safe/injection/off-topic classifier on `yandexgpt-lite`.
+- `src/security/smoke.ts` — guardrail smoke test.
 - `src/ydb_tickets/ydb_tickets.ts` — Cloud Function with `create-ticket` / `list-my-tickets`.
 - `src/ydb_tickets/schema.sql` — YDB schema.
 - `src/ydb_tickets/mcp-tools.yaml` — MCP tool definitions.
@@ -30,17 +34,24 @@ Help-desk agent on Yandex Cloud:
 - `src/shared/iam.ts` — cached metadata IAM token.
 - `src/shared/ydb.ts` — shared YDB driver, metadata auth, `toOptionalUtf8`.
 - `src/shared/pii.ts` — shared PII masking.
+- `tests/shared/` — unit tests for the shared helpers (`node:test`).
+- `tests/security/` — unit tests for the safety classifier.
+- `tsconfig.test.json` — typecheck config that includes `tests/`.
 
 ## Commands
 
 ```bash
 npx tsc --noEmit
+npm test
 npm run build
 npm run build:email-poller
 npm run build:ydb-tickets
 npm run build:email-sender
 npm run smoke:ai-studio
+npm run smoke:classifier
 ```
+
+`npm test` typechecks `tests/` with `tsconfig.test.json`, bundles each test with esbuild into `dist/tests/`, and runs them with Node's built-in `node:test` runner. Test files use `tests/**/*.test.ts`.
 
 `npm run build` builds all three functions. `dist/` is ignored. Build output is bundled with esbuild. The poller and ydb-tickets bundles use:
 
@@ -56,7 +67,7 @@ Schema: `src/ydb_tickets/schema.sql`.
 
 - `tickets`: PK `(id)`, secondary index `tickets_by_user` on `user_id`.
 - `messages`: PK `(user_id, id)`.
-  - `ticket_id` and `model` are nullable.
+  - `ticket_id`, `safety_label` and `model` are nullable.
   - `tokens_in` / `tokens_out` are `Uint64`.
   - `latency_ms` is `Uint32`.
 
@@ -86,19 +97,25 @@ For local scripts outside Yandex Cloud, set `YDB_TOKEN` (`yc iam create-token`) 
 1. Reads unseen IMAP messages.
 2. Extracts sender email from `From`.
 3. Loads latest `HISTORY_LIMIT = 20` messages from YDB.
-4. Inserts incoming user message before the LLM call:
+4. Runs the two-level guardrail (`checkText`): regex prefilter first, then `yandexgpt-lite` (`safe | injection | off-topic`). Classifier errors/timeouts fail open to `safe`.
+5. Inserts incoming user message before the main LLM call:
    - `role = "user"`
    - `ticket_id = NULL`
    - PII-masked text
-5. Calls Responses API with history:
+   - `safety_label` = guardrail verdict
+6. For `injection`, logs `ALERT_INJECTION_BLOCKED` (`source=prefilter|llm`), inserts a fixed refusal as an `agent` message, and does not call the main agent. No ticket is created. The email is still marked `\Seen` because the flow succeeded.
+7. For `off-topic`, continues to the main agent and logs `ALERT_OFF_TOPIC` with `ticketId` (or `null`) after processing.
+8. For `safe` (including classifier fallback), calls Responses API with history:
    - stored `agent` → `assistant`
    - current email is the last `user` message.
-6. Inserts agent reply:
+9. Inserts agent reply:
    - `role = "agent"`
    - model from `getAgentModel()`
    - usage tokens and measured latency.
-7. If a `create-ticket` MCP call succeeded, extracts `ticket_id` and updates both messages by PK `(user_id, id)`.
-8. Marks the email `\Seen` only after the full flow succeeds.
+10. If a `create-ticket` MCP call succeeded, extracts `ticket_id` and updates both messages by PK `(user_id, id)`.
+11. Marks the email `\Seen` only after the full flow succeeds.
+
+Injection messages are stored with their `safety_label` for audit but excluded from `loadRecentMessages()`, so an injection attempt is not replayed to the main model. `off-topic` messages stay in history because they are processed normally.
 
 Per-message errors are caught and logged, but the outer handler still returns `200 {"statusCode":200,"body":"ok"}`. If the poller “reads nothing”, check Cloud Function logs for:
 
@@ -266,6 +283,36 @@ Used by:
 
 The raw current email is still passed to the LLM; masking applies to stored data.
 
+## Safety classifier
+
+Two levels:
+
+1. `src/security/prefilter.ts` — synchronous regex prefilter with no network calls. It normalizes text (NFKC, lowercase, zero-width removal, punctuation → space) and blocks explicit instruction overrides, prompt extraction, jailbreak/role overrides, and destructive SQL (`DROP TABLE`, `TRUNCATE TABLE`, `DELETE`/`UPDATE`/`ALTER` on `tickets`/`messages`).
+2. `src/security/classifier.ts` — few-shot `safe | injection | off-topic` classifier on `yandexgpt-lite` (roughly 10x cheaper than the main model), same Responses API endpoint, no tools, small `max_output_tokens`.
+
+`src/security/guardrail.ts` orchestrates both:
+
+- prefilter match → `{label: "injection", source: "prefilter", ruleId}` without calling the LLM;
+- otherwise `classifyText`; its label is passed through;
+- classifier error/timeout/unparseable answer → `{label: "safe", source: "fallback"}` (fail-open).
+
+Poller behavior:
+
+- `injection` (either level) → log `ALERT_INJECTION_BLOCKED`, insert refusal, do **not** call the main agent, no ticket.
+- `off-topic` → call the main agent, ticket is created by the agent's normal rules, then log `ALERT_OFF_TOPIC` with `ticketId` or `null`.
+- `fallback` → log `ALERT_CLASSIFIER_FALLBACK`, continue as `safe`.
+- Alerts are structured JSON via `console.warn` and contain `messageId`, `source`, `rule`/`model`, `latencyMs`, no raw text or email.
+
+Env and storage:
+
+- `AI_STUDIO_CLASSIFIER_MODEL` (default `yandexgpt-lite`; accepts a short name or full `gpt://...` URI, so a tuned model can be plugged in without code changes).
+- `AI_STUDIO_CLASSIFIER_TIMEOUT_MS` (default `8000`, minimum `1000`).
+- `parseSafetyLabel()` accepts case, punctuation, markdown and Russian synonyms; `injection` wins when several labels appear.
+- `messages.safety_label` stores the verdict. `loadRecentMessages()` keeps `safety_label IS NULL OR safety_label IN ('safe', 'off-topic')`, so only injection attempts are excluded from history. Legacy rows with `NULL` stay visible.
+- Add the column to an existing table with `ALTER TABLE messages ADD COLUMN safety_label Utf8?;`.
+- `npm run smoke:classifier` checks prefilter and LLM paths live and prints `label`, `source` and `ruleId`.
+- A Workflow `foundationModelsCall` step is an alternative where the YaWL version supports it, but the poller calls the Responses API directly so classification stays in the same request path and can block before the main agent runs.
+
 ## Cloud resources observed in this session
 
 Folder:
@@ -367,3 +414,6 @@ If logging CLI fails with `failed to find LogGroup with name "default"` or `Unav
 - A text-agent ID from Agent Atelier does **not** resolve and fails the `build_digest` step with `404 assistant with id <...> not found`.
 - `file_search` was verified live with `help-desk-kb`: the response contains `file_search_call` and `file_citation` annotations; combining MCP and `file_search` in one `tools` array works.
 - `npm run smoke:ai-studio` passes with `AI_STUDIO_SEARCH_INDEX_ID` set and asserts a `file_search_call` in the output.
+- `npx tsc --noEmit` and `npm test` pass with the classifier tests (label parsing, prompt/model wiring, error and fallback paths).
+- `npm run build` passes with the poller bundle including the classifier.
+- The live `npm run smoke:classifier` run is documented in `README.md`; it requires `YC_IAM_TOKEN` and `YC_FOLDER_ID`.

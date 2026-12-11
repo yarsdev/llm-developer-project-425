@@ -31,6 +31,7 @@ CREATE TABLE messages (
   ticket_id    Utf8?,       -- ссылка на tickets.id; NULL, если реплика вне тикета
   role         Utf8,        -- user | agent
   text         Utf8,        -- текст сообщения (после PII-маскирования)
+  safety_label Utf8?,       -- safe | injection | off-topic; injection не попадает в историю
   model        Utf8?,       -- какая модель отвечала (если role=agent) — заполняет poller
   tokens_in    Uint64,      -- из usage ответа Responses API — пишет poller
   tokens_out   Uint64,

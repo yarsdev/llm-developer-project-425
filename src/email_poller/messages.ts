@@ -1,4 +1,5 @@
 import { AUTO_TX, Types, TypedData, TypedValues } from "ydb-sdk";
+import type { SafetyLabel } from "../security/classifier";
 import { getYdbDriver, toOptionalUtf8 } from "../shared/ydb";
 
 export type MessageRole = "user" | "agent";
@@ -7,6 +8,7 @@ export type StoredMessage = {
   id: string;
   role: MessageRole;
   text: string;
+  safetyLabel: SafetyLabel | null;
 };
 
 export type NewMessage = {
@@ -14,6 +16,7 @@ export type NewMessage = {
   userId: string;
   role: MessageRole;
   text: string;
+  safetyLabel: SafetyLabel | null;
   model: string | null;
   tokensIn: number;
   tokensOut: number;
@@ -25,7 +28,14 @@ type MessageDbRow = {
   id?: unknown;
   role?: unknown;
   text?: unknown;
+  safety_label?: unknown;
 };
+
+function toSafetyLabel(value: unknown): SafetyLabel | null {
+  return value === "safe" || value === "injection" || value === "off-topic"
+    ? value
+    : null;
+}
 
 const DEFAULT_HISTORY_LIMIT = 20;
 const MAX_HISTORY_LIMIT = 100;
@@ -51,9 +61,10 @@ export async function loadRecentMessages(
     const query = `
       DECLARE $user_id AS Utf8;
 
-      SELECT id, role, text
+      SELECT id, role, text, safety_label
       FROM messages
       WHERE user_id = $user_id
+        AND (safety_label IS NULL OR safety_label IN ('safe', 'off-topic'))
       ORDER BY created_at DESC
       LIMIT ${safeLimit};
     `;
@@ -76,6 +87,7 @@ export async function loadRecentMessages(
           id: String(row.id ?? ""),
           role: row.role === "agent" ? "agent" : "user",
           text: String(row.text ?? ""),
+          safetyLabel: toSafetyLabel(row.safety_label),
         }),
       )
       .reverse();
@@ -92,6 +104,7 @@ export async function insertMessage(message: NewMessage): Promise<void> {
       DECLARE $ticket_id AS Utf8?;
       DECLARE $role AS Utf8;
       DECLARE $text AS Utf8;
+      DECLARE $safety_label AS Utf8?;
       DECLARE $model AS Utf8?;
       DECLARE $tokens_in AS Uint64;
       DECLARE $tokens_out AS Uint64;
@@ -99,11 +112,11 @@ export async function insertMessage(message: NewMessage): Promise<void> {
       DECLARE $created_at AS Timestamp;
 
       UPSERT INTO messages (
-        id, user_id, ticket_id, role, text, model,
+        id, user_id, ticket_id, role, text, safety_label, model,
         tokens_in, tokens_out, latency_ms, created_at
       )
       VALUES (
-        $id, $user_id, $ticket_id, $role, $text, $model,
+        $id, $user_id, $ticket_id, $role, $text, $safety_label, $model,
         $tokens_in, $tokens_out, $latency_ms, $created_at
       );
     `;
@@ -116,6 +129,7 @@ export async function insertMessage(message: NewMessage): Promise<void> {
         $ticket_id: TypedValues.optionalNull(Types.UTF8),
         $role: TypedValues.utf8(message.role),
         $text: TypedValues.utf8(message.text),
+        $safety_label: toOptionalUtf8(message.safetyLabel),
         $model: toOptionalUtf8(message.model),
         $tokens_in: TypedValues.uint64(message.tokensIn),
         $tokens_out: TypedValues.uint64(message.tokensOut),

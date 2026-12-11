@@ -1,6 +1,6 @@
 import { getMetadataIamToken } from "../shared/iam";
 
-const RESPONSES_URL = "https://ai.api.cloud.yandex.net/v1/responses";
+export const RESPONSES_URL = "https://ai.api.cloud.yandex.net/v1/responses";
 
 const DEFAULT_MCP_SERVER_URL =
   "https://db8ac0c40o12s2dvkjqc.fi4781wp.mcpgw.serverless.yandexcloud.net/sse";
@@ -84,7 +84,7 @@ export type AgentResult = {
   raw: Record<string, unknown>;
 };
 
-async function getAuthorizationHeader(): Promise<string> {
+export async function getAuthorizationHeader(): Promise<string> {
   // Local runs: pass an IAM token explicitly.
   const iamToken = process.env.YC_IAM_TOKEN?.trim();
   if (iamToken) {
@@ -101,7 +101,7 @@ async function getAuthorizationHeader(): Promise<string> {
   return `Bearer ${await getMetadataIamToken()}`;
 }
 
-function getFolderId(): string {
+export function getFolderId(): string {
   const folderId =
     process.env.YC_FOLDER_ID?.trim() ?? process.env.AI_STUDIO_FOLDER_ID?.trim();
   if (!folderId) {
@@ -112,18 +112,20 @@ function getFolderId(): string {
 
 /**
  * The Responses API expects a model URI, not a bare model name. Accept both
- * a full URI from AI_STUDIO_MODEL and a short name such as "yandexgpt".
+ * a full URI and a short name such as "yandexgpt" or "yandexgpt-lite".
  */
-export function getAgentModel(): string {
-  const configured = process.env.AI_STUDIO_MODEL?.trim() || "yandexgpt";
-  if (configured.includes("://")) {
-    return configured;
+export function buildModelUri(configured: string): string {
+  const model = configured.trim();
+  if (model.includes("://")) {
+    return model;
   }
 
-  const modelPath = configured.includes("/")
-    ? configured
-    : `${configured}/latest`;
+  const modelPath = model.includes("/") ? model : `${model}/latest`;
   return `gpt://${getFolderId()}/${modelPath}`;
+}
+
+export function getAgentModel(): string {
+  return buildModelUri(process.env.AI_STUDIO_MODEL?.trim() || "yandexgpt");
 }
 
 export function getMcpServerUrl(): string {
@@ -201,7 +203,7 @@ export function getAgentTools() {
   return [...getMcpTools(), ...getFileSearchTools()];
 }
 
-function normalizeUsage(raw: unknown): Usage {
+export function normalizeUsage(raw: unknown): Usage {
   const usage: Usage = {};
   if (!raw || typeof raw !== "object") return usage;
 
@@ -241,6 +243,40 @@ function normalizeUsage(raw: unknown): Usage {
     usage.outputTokensDetails = normalized;
   }
   return usage;
+}
+
+/**
+ * Extracts plain text parts from a Responses API payload. Only `message`
+ * items are considered: tool calls and reasoning items are not user-visible.
+ */
+export function extractResponseText(raw: unknown): string {
+  if (!raw || typeof raw !== "object") return "";
+  const output = Array.isArray((raw as Record<string, unknown>).output)
+    ? ((raw as Record<string, unknown>).output as unknown[])
+    : [];
+  const textParts: string[] = [];
+
+  for (const item of output) {
+    if (!item || typeof item !== "object") continue;
+    const outputItem = item as Record<string, any>;
+    if (outputItem.type !== "message") continue;
+
+    const content = Array.isArray(outputItem.content)
+      ? (outputItem.content as unknown[])
+      : [];
+    for (const part of content) {
+      if (!part || typeof part !== "object") continue;
+      const record = part as Record<string, unknown>;
+      if (
+        typeof record.text === "string" &&
+        (record.type === "output_text" || record.type === "text")
+      ) {
+        textParts.push(record.text);
+      }
+    }
+  }
+
+  return textParts.join("\n").trim();
 }
 
 function normalizeMcpCall(source: Record<string, any>): McpCall {
@@ -335,7 +371,6 @@ export async function callAgent(
   const output = Array.isArray(raw.output) ? raw.output : [];
   const mcpCalls: McpCall[] = [];
   const approvalRequests: McpApprovalRequest[] = [];
-  const textParts: string[] = [];
 
   for (const item of output) {
     if (!item || typeof item !== "object") continue;
@@ -345,27 +380,13 @@ export async function callAgent(
       mcpCalls.push(normalizeMcpCall(outputItem));
     } else if (outputItem.type === "mcp_approval_request") {
       approvalRequests.push(normalizeMcpApprovalRequest(outputItem));
-    } else if (outputItem.type === "message") {
-      const content = Array.isArray(outputItem.content)
-        ? outputItem.content
-        : [];
-      for (const part of content) {
-        if (
-          part &&
-          typeof part === "object" &&
-          typeof part.text === "string" &&
-          (part.type === "output_text" || part.type === "text")
-        ) {
-          textParts.push(part.text);
-        }
-      }
     }
   }
 
   const usage = normalizeUsage(raw.usage);
 
   return {
-    text: textParts.join("\n").trim(),
+    text: extractResponseText(raw),
     mcpCalls,
     approvalRequests,
     usage,

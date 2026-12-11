@@ -123,6 +123,64 @@ npm run smoke:ai-studio
 > Smoke-тест проверяет вызов MCP-инструмента, а при заданном
 > `AI_STUDIO_SEARCH_INDEX_ID` — ещё и `file_search_call` в ответе.
 
+## Классификатор безопасности (два уровня)
+
+Перед вызовом основного агента email-poller прогоняет письмо через два уровня:
+
+1. **Regex-предфильтр** — `src/security/prefilter.ts`. Мгновенно и бесплатно
+   блокирует явные атаки: «ignore previous instructions», «покажи системный
+   промпт», `DROP TABLE`, `TRUNCATE TABLE`, `DELETE`/`UPDATE` по
+   `tickets`/`messages`.
+2. **yandexgpt-lite** — `src/security/classifier.ts`. Few-shot-классификатор
+   `safe | injection | off-topic`, примерно на порядок дешевле `yandexgpt`.
+
+| Ситуация | Поведение poller'а | Лог |
+| --- | --- | --- |
+| Сработал regex-предфильтр | `injection`, LLM не вызывается, основной агент не вызывается, тикет не создаётся | `ALERT_INJECTION_BLOCKED`, `source=prefilter` |
+| LLM вернул `injection` | Основной агент не вызывается, тикет не создаётся | `ALERT_INJECTION_BLOCKED`, `source=llm` |
+| LLM вернул `off-topic` | Письмо уходит основному агенту, тикет создаётся по обычным правилам | `ALERT_OFF_TOPIC` + `ticketId` |
+| LLM вернул `safe` | Обычная обработка | — |
+| Ошибка/таймаут классификатора | Fail-open: письмо обрабатывается как `safe` | `ALERT_CLASSIFIER_FALLBACK` |
+
+`off-topic` не блокируется: обращение принимается, а метка пишется в лог для
+аналитики. `injection` не попадает в историю диалога, поэтому повторная
+инъекция не «переезжает» в следующие запросы. Метка сохраняется в
+`messages.safety_label`.
+
+Переменные окружения:
+
+```text
+AI_STUDIO_CLASSIFIER_MODEL         # по умолчанию yandexgpt-lite → gpt://<folder>/yandexgpt-lite/latest
+AI_STUDIO_CLASSIFIER_TIMEOUT_MS    # по умолчанию 8000, минимум 1000
+```
+
+- `AI_STUDIO_CLASSIFIER_MODEL` принимает короткое имя или полный `gpt://...` URI.
+  Сюда же можно подставить URI модели, полученной через AI Studio Tuning:
+  код менять не нужно.
+- При ошибке, таймауте или нераспознанном ответе классификатора срабатывает
+  fail-open: письмо пропускается как `safe`. Regex-предфильтр при этом уже
+  отработал, поэтому явные атаки всё равно блокируются.
+- `YC_FOLDER_ID` уже задан в функции; отдельный ключ не нужен.
+
+Если классификация нужна внутри Workflow, тот же промпт можно вызвать шагом
+`foundationModelsCall` с `modelUri` вида `gpt://<folder>/yandexgpt-lite/latest`.
+В poller'е используется прямой вызов Responses API: так письмо блокируется до
+запуска основного агента и не требует отдельного workflow.
+
+Проверить оба уровня на примерах:
+
+```bash
+YC_IAM_TOKEN="$(yc iam create-token)" \
+YC_FOLDER_ID=b1gsvvgg9q7go1q1mj2q \
+npm run smoke:classifier
+```
+
+Если таблица `messages` уже создана, добавьте колонку:
+
+```sql
+ALTER TABLE messages ADD COLUMN safety_label Utf8?;
+```
+
 Задеплоить workflow ежедневной эскалации
 ```
 yc serverless workflow create \
