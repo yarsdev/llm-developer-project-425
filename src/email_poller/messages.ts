@@ -1,5 +1,5 @@
 import { AUTO_TX, Types, TypedData, TypedValues } from "ydb-sdk";
-import { getYdbDriver } from "../shared/ydb";
+import { getYdbDriver, toOptionalUtf8 } from "../shared/ydb";
 
 export type MessageRole = "user" | "agent";
 
@@ -33,12 +33,6 @@ const MAX_HISTORY_LIMIT = 100;
 function normalizeLimit(limit: number): number {
   if (!Number.isFinite(limit)) return DEFAULT_HISTORY_LIMIT;
   return Math.max(1, Math.min(MAX_HISTORY_LIMIT, Math.trunc(limit)));
-}
-
-function toOptionalUtf8(value: string | null) {
-  return value === null
-    ? TypedValues.optionalNull(Types.UTF8)
-    : TypedValues.optional(TypedValues.utf8(value));
 }
 
 /**

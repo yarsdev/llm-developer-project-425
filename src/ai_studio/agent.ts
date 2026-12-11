@@ -1,6 +1,6 @@
+import { getMetadataIamToken } from "../shared/iam";
+
 const RESPONSES_URL = "https://ai.api.cloud.yandex.net/v1/responses";
-const METADATA_TOKEN_URL =
-  "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token";
 
 const DEFAULT_MCP_SERVER_URL =
   "https://db8ac0c40o12s2dvkjqc.fi4781wp.mcpgw.serverless.yandexcloud.net/sse";
@@ -83,37 +83,6 @@ export type AgentResult = {
   usage: Usage;
   raw: Record<string, unknown>;
 };
-
-let cachedIamToken: { value: string; expiresAt: number } | undefined;
-
-async function getMetadataIamToken(): Promise<string> {
-  const now = Date.now();
-  if (cachedIamToken && cachedIamToken.expiresAt > now + 60_000) {
-    return cachedIamToken.value;
-  }
-
-  const response = await fetch(METADATA_TOKEN_URL, {
-    headers: { "Metadata-Flavor": "Google" },
-    signal: AbortSignal.timeout(5000),
-  });
-  if (!response.ok) {
-    throw new Error(
-      `Failed to fetch metadata IAM token: ${response.status} ${response.statusText}`,
-    );
-  }
-
-  const data = (await response.json()) as {
-    access_token?: string;
-    expires_in?: number;
-  };
-  if (!data.access_token) {
-    throw new Error("Metadata response does not contain access_token");
-  }
-
-  const ttlMs = (data.expires_in ?? 3600) * 1000;
-  cachedIamToken = { value: data.access_token, expiresAt: now + ttlMs };
-  return data.access_token;
-}
 
 async function getAuthorizationHeader(): Promise<string> {
   // Local runs: pass an IAM token explicitly.

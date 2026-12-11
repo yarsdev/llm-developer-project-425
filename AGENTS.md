@@ -22,7 +22,13 @@ Help-desk agent on Yandex Cloud:
 - `src/ydb_tickets/WORKFLOW.md` — deploy/update/cron commands for the workflow.
 - `src/email_sender/email_sender.ts` — Cloud Function that emails the operator digest (nodemailer).
 - `src/workflow.yaml` — Yandex Workflows (YaWL 0.1) auto-escalation spec.
-- `src/shared/ydb.ts` — shared YDB driver and metadata auth.
+- `src/shared/errors.ts` — `ValidationError` / `ConfigError` mapped to HTTP codes.
+- `src/shared/validation.ts` — `requireString` (non-empty, trimmed).
+- `src/shared/env.ts` — `requireEnv`.
+- `src/shared/http.ts` — event/body parsing (`readJsonBody`, `isHttpEvent`) and `jsonResponse`.
+- `src/shared/dates.ts` — `toIsoString`.
+- `src/shared/iam.ts` — cached metadata IAM token.
+- `src/shared/ydb.ts` — shared YDB driver, metadata auth, `toOptionalUtf8`.
 - `src/shared/pii.ts` — shared PII masking.
 
 ## Commands

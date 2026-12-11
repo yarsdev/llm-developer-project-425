@@ -1,7 +1,11 @@
 import { randomUUID } from "crypto";
 import { TypedValues, TypedData, AUTO_TX } from "ydb-sdk";
+import { toIsoString } from "../shared/dates";
+import { ValidationError } from "../shared/errors";
+import { isHttpEvent, jsonResponse, readJsonBody } from "../shared/http";
 import { maskPii } from "../shared/pii";
 import { getYdbDriver } from "../shared/ydb";
+import { requireString } from "../shared/validation";
 
 type Action = "create-ticket" | "list-my-tickets";
 
@@ -59,45 +63,7 @@ function normalizeInput(raw: Record<string, unknown>): Input {
 }
 
 function parseEvent(event: unknown): Input {
-  if (!event) {
-    return {};
-  }
-
-  // Some callers may pass the JSON payload as a raw string.
-  if (typeof event === "string") {
-    try {
-      const parsed = JSON.parse(event);
-      return parsed && typeof parsed === "object"
-        ? normalizeInput(parsed as Record<string, unknown>)
-        : {};
-    } catch {
-      return {};
-    }
-  }
-
-  if (typeof event !== "object") {
-    return {};
-  }
-
-  const e = event as Record<string, unknown>;
-
-  // HTTP / API Gateway style: body is a (possibly base64-encoded) JSON string.
-  if (typeof e.body === "string") {
-    const body =
-      e.isBase64Encoded === true
-        ? Buffer.from(e.body, "base64").toString("utf8")
-        : e.body;
-    try {
-      const parsed = JSON.parse(body);
-      if (parsed && typeof parsed === "object") {
-        return normalizeInput(parsed as Record<string, unknown>);
-      }
-    } catch {
-      // fall through to top-level fields
-    }
-  }
-
-  return normalizeInput(e);
+  return normalizeInput(readJsonBody(event));
 }
 
 function resolveAction(input: Input): Action | undefined {
@@ -111,29 +77,6 @@ function resolveAction(input: Input): Action | undefined {
   if (input.userId) {
     return "list-my-tickets";
   }
-}
-
-function toIsoString(value: Date | string | number): string {
-  if (value instanceof Date) {
-    return value.toISOString();
-  }
-  if (typeof value === "number") {
-    return new Date(value).toISOString();
-  }
-  const d = new Date(value);
-  if (!Number.isNaN(d.getTime())) {
-    return d.toISOString();
-  }
-  return String(value);
-}
-
-class ValidationError extends Error {}
-
-function requireString(value: unknown, field: string): string {
-  if (typeof value !== "string" || value.trim() === "") {
-    throw new ValidationError(`Field "${field}" is required`);
-  }
-  return value;
 }
 
 async function createTicket(input: Input) {
@@ -221,10 +164,7 @@ async function listMyTickets(input: Input) {
 }
 
 const handle = async (event: unknown) => {
-  const isHttp =
-    !!event &&
-    typeof event === "object" &&
-    "httpMethod" in (event as Record<string, unknown>);
+  const isHttp = isHttpEvent(event);
 
   try {
     const input = parseEvent(event);
@@ -251,22 +191,14 @@ const handle = async (event: unknown) => {
       "error" in (result as Record<string, unknown>)
         ? 400
         : 200;
-    return {
-      statusCode,
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(result),
-    };
+    return jsonResponse(statusCode, result);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     console.error("ydb-tickets error:", message);
     const errBody = { error: message };
     if (isHttp) {
       const statusCode = error instanceof ValidationError ? 400 : 500;
-      return {
-        statusCode,
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(errBody),
-      };
+      return jsonResponse(statusCode, errBody);
     }
     return errBody;
   }
