@@ -35,4 +35,15 @@ describe("requireEnv", () => {
     process.env[NAME] = "   ";
     assert.throws(() => requireEnv(NAME), ConfigError);
   });
+
+  it("reads from an explicit source object", () => {
+    assert.equal(
+      requireEnv(NAME, { [NAME]: "  from-source  " } as NodeJS.ProcessEnv),
+      "from-source",
+    );
+    assert.throws(
+      () => requireEnv(NAME, {} as NodeJS.ProcessEnv),
+      ConfigError,
+    );
+  });
 });

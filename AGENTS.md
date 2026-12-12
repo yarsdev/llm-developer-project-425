@@ -7,13 +7,15 @@ Help-desk agent on Yandex Cloud:
 - TypeScript, Node.js Cloud Functions.
 - YDB for tickets and conversation telemetry.
 - AI Studio Responses API with MCP tools.
-- Email poller reads IMAP and writes history/telemetry directly to YDB.
+- Email poller reads IMAP, replies to the sender over SMTP, and writes history/telemetry directly to YDB.
 - Yandex Workflows escalates overdue tickets and emails the operator a digest via the `email-sender` function.
 
 ## Layout
 
 - `src/email_poller/email_poller.ts` — IMAP poller and per-email flow.
 - `src/email_poller/messages.ts` — direct YDB reads/writes for `messages`.
+- `src/email_poller/reply.ts` — SMTP reply to the sender: config, subject/thread headers, ticket-id suffix, loop guard.
+- `src/email_poller/ids.ts` — deterministic UUIDs so a retry overwrites the same `messages` rows.
 - `src/ai_studio/agent.ts` — Responses API client, MCP config, agent instructions.
 - `src/ai_studio/smoke.ts` — AI Studio smoke test.
 - `src/security/prefilter.ts` — regex prefilter for explicit injection/SQL attacks.
@@ -36,6 +38,7 @@ Help-desk agent on Yandex Cloud:
 - `src/shared/pii.ts` — shared PII masking.
 - `tests/shared/` — unit tests for the shared helpers (`node:test`).
 - `tests/security/` — unit tests for the safety classifier.
+- `tests/email_poller/` — unit tests for reply building and deterministic ids.
 - `tsconfig.test.json` — typecheck config that includes `tests/`.
 
 ## Commands
@@ -98,22 +101,28 @@ For local scripts outside Yandex Cloud, set `YDB_TOKEN` (`yc iam create-token`) 
 2. Extracts sender email from `From`.
 3. Loads latest `HISTORY_LIMIT = 20` messages from YDB.
 4. Runs the two-level guardrail (`checkText`): regex prefilter first, then `yandexgpt-lite` (`safe | injection | off-topic`). Classifier errors/timeouts fail open to `safe`.
-5. Inserts incoming user message before the main LLM call:
+5. Reads `SMTP_*` config up front (`getReplyConfig`). Messages are skipped (and marked seen) when the sender is the Help Desk mailbox itself, `mailer-daemon`/`postmaster`, or the mail is auto-submitted (`Auto-Submitted`, `Precedence: bulk|auto_reply|junk|list`).
+6. Derives message ids deterministically from the original `Message-ID` + role (`stableMessageId`), so retries UPSERT the same `(user_id, id)` rows instead of duplicating them.
+7. Inserts incoming user message before the main LLM call:
    - `role = "user"`
    - `ticket_id = NULL`
    - PII-masked text
    - `safety_label` = guardrail verdict
-6. For `injection`, logs `ALERT_INJECTION_BLOCKED` (`source=prefilter|llm`), inserts a fixed refusal as an `agent` message, and does not call the main agent. No ticket is created. The email is still marked `\Seen` because the flow succeeded.
-7. For `off-topic`, continues to the main agent and logs `ALERT_OFF_TOPIC` with `ticketId` (or `null`) after processing.
-8. For `safe` (including classifier fallback), calls Responses API with history:
-   - stored `agent` → `assistant`
-   - current email is the last `user` message.
-9. Inserts agent reply:
-   - `role = "agent"`
-   - model from `getAgentModel()`
-   - usage tokens and measured latency.
-10. If a `create-ticket` MCP call succeeded, extracts `ticket_id` and updates both messages by PK `(user_id, id)`.
-11. Marks the email `\Seen` only after the full flow succeeds.
+8. For `injection`, logs `ALERT_INJECTION_BLOCKED` (`source=prefilter|llm`), inserts a fixed refusal as an `agent` message, sends the same refusal to the sender over SMTP, and does not call the main agent. No ticket is created. The email is marked `\Seen` only after the SMTP call succeeds.
+9. For `off-topic`, continues to the main agent and logs `ALERT_OFF_TOPIC` with `ticketId` (or `null`) after processing.
+10. For `safe` (including classifier fallback), calls Responses API with history:
+    - stored `agent` → `assistant`
+    - current email is the last `user` message.
+11. Builds the reply text (`buildReplyText`): an empty model answer is replaced with a fallback, and `Номер заявки: <id>` is appended when the model omitted the id.
+12. Inserts the agent reply with the same text that is emailed:
+    - `role = "agent"`
+    - model from `getAgentModel()`
+    - usage tokens and measured latency.
+13. If a `create-ticket` MCP call succeeded, extracts `ticket_id` and updates both messages by PK `(user_id, id)`.
+14. Sends the reply over SMTP (`sendReply`): `To` is the `From` address only, `Subject` is `Re: ...` without duplicate prefixes, `In-Reply-To`/`References` preserve the thread, `From` is `SMTP_FROM` → `HELPDESK_MAILBOX` → `SMTP_USER`, and `X-HelpDesk-Reply: 1` marks the mail to prevent loops.
+15. Marks the email `\Seen` only after insert, ticket attach, and SMTP send all succeed.
+
+SMTP env for the poller: `SMTP_HOST`, `SMTP_PORT` (default `465`), `SMTP_SECURE` (default `true` on 465), `SMTP_USER`, `SMTP_PASSWORD` (Lockbox `email-credentials`, key `password`), optional `SMTP_FROM` / `HELPDESK_MAILBOX`. Reply logs contain only message ids and `ticketId`, never the recipient or body.
 
 Injection messages are stored with their `safety_label` for audit but excluded from `loadRecentMessages()`, so an injection attempt is not replayed to the main model. `off-topic` messages stay in history because they are processed normally.
 
@@ -161,6 +170,8 @@ YaWL 0.1 specifics:
 ## Email sender function
 
 `src/email_sender/email_sender.ts` — Node.js Cloud Function (`email_sender.handle`) that sends the digest via SMTP with nodemailer.
+
+- Replies to users are sent by `email-poller` (`src/email_poller/reply.ts`), not by this function. `email-sender` is operator-only.
 
 - Build: `npm run build:email-sender` → `dist/email_sender.js`.
 - Env: `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_FROM`, `SMTP_PASSWORD` (Lockbox `email-credentials`, key `password`), `OPERATOR_EMAIL`.

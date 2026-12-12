@@ -1,4 +1,3 @@
-import { randomUUID } from "crypto";
 import { performance } from "node:perf_hooks";
 import { ImapFlow } from "imapflow";
 import { simpleParser, type ParsedMail } from "mailparser";
@@ -11,12 +10,20 @@ import {
 import { INJECTION_REFUSAL } from "../security/classifier";
 import { checkText } from "../security/guardrail";
 import { maskPii } from "../shared/pii";
+import { stableMessageId } from "./ids";
 import {
   attachTicketToMessages,
   insertMessage,
   loadRecentMessages,
   type StoredMessage,
 } from "./messages";
+import {
+  buildReplyText,
+  getReplyConfig,
+  getSenderEmail,
+  sendReply,
+  shouldSendReply,
+} from "./reply";
 
 const HISTORY_LIMIT = 20;
 const UUID_PATTERN =
@@ -35,14 +42,6 @@ const getAuthConfig = () => {
     pass,
   };
 };
-
-function getSenderEmail(mail: ParsedMail): string {
-  const address = mail.from?.value.find((entry) => entry.address)?.address;
-  if (!address?.trim()) {
-    throw new Error("Cannot determine sender email");
-  }
-  return address.trim().toLowerCase();
-}
 
 function buildUserText(mail: ParsedMail, senderEmail: string): string {
   return [
@@ -152,11 +151,43 @@ function logAlert(
 
 async function processMail(mail: ParsedMail): Promise<void> {
   const userId = getSenderEmail(mail);
-  const userText = buildUserText(mail, userId);
+  const replyConfig = getReplyConfig();
+  const messageId = mail.messageId ?? null;
 
-  // History is read before the current incoming message is persisted.
-  const history = await loadRecentMessages(userId, HISTORY_LIMIT);
-  const userMessageId = randomUUID();
+  const ownAddresses = [
+    replyConfig.user,
+    replyConfig.from,
+    process.env.HELPDESK_MAILBOX ?? "",
+  ];
+  if (!shouldSendReply(mail, userId, ownAddresses)) {
+    console.log("skip reply for self or auto-submitted message:", { messageId });
+    return;
+  }
+
+  const userText = buildUserText(mail, userId);
+  const fallbackSeed = `${userId}\u0000${userText}`;
+  const userMessageId = stableMessageId(
+    mail.messageId,
+    userId,
+    "user",
+    fallbackSeed,
+  );
+  const agentMessageId = stableMessageId(
+    mail.messageId,
+    userId,
+    "agent",
+    fallbackSeed,
+  );
+
+  // History is read before the current incoming message is persisted. Rows
+  // from a previous attempt at the same email are excluded so a retry does not
+  // feed the model its own unfinished reply.
+  const history = (
+    await loadRecentMessages(userId, HISTORY_LIMIT)
+  ).filter(
+    (message) =>
+      message.id !== userMessageId && message.id !== agentMessageId,
+  );
 
   // Two-level guardrail: regex prefilter, then yandexgpt-lite.
   const guard = await checkText(userText);
@@ -192,7 +223,7 @@ async function processMail(mail: ParsedMail): Promise<void> {
     });
 
     await insertMessage({
-      id: randomUUID(),
+      id: agentMessageId,
       userId,
       role: "agent",
       text: INJECTION_REFUSAL,
@@ -202,6 +233,16 @@ async function processMail(mail: ParsedMail): Promise<void> {
       tokensOut: 0,
       latencyMs: 0,
       createdAt: new Date(),
+    });
+
+    const sent = await sendReply(mail, INJECTION_REFUSAL, {
+      config: replyConfig,
+    });
+    console.log("reply sent:", {
+      messageId: sent.messageId,
+      sourceMessageId: messageId,
+      ticketId: null,
+      kind: "injection",
     });
     return;
   }
@@ -220,12 +261,14 @@ async function processMail(mail: ParsedMail): Promise<void> {
 
   logAgentResult(result);
 
-  const agentMessageId = randomUUID();
+  const ticketId = findCreatedTicketId(result);
+  const replyText = buildReplyText(result.text, ticketId);
+
   await insertMessage({
     id: agentMessageId,
     userId,
     role: "agent",
-    text: maskPii(result.text),
+    text: maskPii(replyText),
     safetyLabel: null,
     model: getAgentModel(),
     tokensIn: result.usage.inputTokens ?? 0,
@@ -234,7 +277,6 @@ async function processMail(mail: ParsedMail): Promise<void> {
     createdAt: new Date(),
   });
 
-  const ticketId = findCreatedTicketId(result);
   if (ticketId) {
     await attachTicketToMessages(
       userId,
@@ -243,6 +285,13 @@ async function processMail(mail: ParsedMail): Promise<void> {
     );
     console.log("attached ticket_id:", ticketId);
   }
+
+  const sent = await sendReply(mail, replyText, { config: replyConfig });
+  console.log("reply sent:", {
+    messageId: sent.messageId,
+    sourceMessageId: messageId,
+    ticketId: ticketId ?? null,
+  });
 
   if (guard.label === "off-topic") {
     logAlert("ALERT_OFF_TOPIC", {
@@ -256,7 +305,7 @@ async function processMail(mail: ParsedMail): Promise<void> {
 
 const pullUnread = async () => {
   const client = new ImapFlow({
-    host: "imap.yandex.ru",
+    host: process.env.IMAP_HOST?.trim() || "imap.yandex.ru",
     port: 993,
     secure: true,
     auth: getAuthConfig(),
