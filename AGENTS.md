@@ -54,7 +54,7 @@ npm run smoke:ai-studio
 npm run smoke:classifier
 ```
 
-`npm test` typechecks `tests/` with `tsconfig.test.json`, bundles each test with esbuild into `dist/tests/`, and runs them with Node's built-in `node:test` runner. Test files use `tests/**/*.test.ts`.
+`npm test` typechecks `tests/` with `tsconfig.test.json`, bundles each test with esbuild into `dist/tests/`, and runs them with Node's built-in `node:test` runner. Test files use `tests/**/*.node-test.ts`.
 
 `npm run build` builds all three functions. `dist/` is ignored. Build output is bundled with esbuild. The poller and ydb-tickets bundles use:
 
