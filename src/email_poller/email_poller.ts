@@ -2,6 +2,7 @@ import { performance } from "node:perf_hooks";
 import { ImapFlow } from "imapflow";
 import { simpleParser, type ParsedMail } from "mailparser";
 import {
+  assertKnowledgeBaseConfigured,
   callAgent,
   getAgentModel,
   type AgentMessage,
@@ -125,6 +126,16 @@ function findCreatedTicketId(result: AgentResult): string | undefined {
 
 function logAgentResult(result: AgentResult): void {
   console.log("AI Studio text:", result.text);
+
+  const output = Array.isArray(result.raw.output) ? result.raw.output : [];
+  const fileSearchCalls = output.filter(
+    (item) =>
+      item &&
+      typeof item === "object" &&
+      (item as Record<string, unknown>).type === "file_search_call",
+  ).length;
+  console.log("file_search_calls:", fileSearchCalls);
+
   for (const call of result.mcpCalls) {
     console.log(
       "mcp_call:",
@@ -256,6 +267,9 @@ async function processMail(mail: ParsedMail): Promise<void> {
   }
 
   const startedAt = performance.now();
+  // Answers must be grounded in the corporate knowledge base.
+  const knowledgeBaseIds = assertKnowledgeBaseConfigured();
+  console.log("knowledge_base:", { indexIds: knowledgeBaseIds });
   const result = await callAgent(toAgentInput(history, userText));
   const latencyMs = Math.max(0, Math.round(performance.now() - startedAt));
 

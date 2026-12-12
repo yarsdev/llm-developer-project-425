@@ -1,4 +1,5 @@
 import { getMetadataIamToken } from "../shared/iam";
+import { ConfigError } from "../shared/errors";
 
 export const RESPONSES_URL = "https://ai.api.cloud.yandex.net/v1/responses";
 
@@ -21,7 +22,7 @@ Email отправителя бери из поля «От» текущего п
 
 Не выдумывай ticket_id, статусы, даты и другие данные — бери их только из результата инструмента.`;
 
-const KNOWLEDGE_BASE_INSTRUCTIONS = `Если вопрос касается IT-поддержки, регламентов или внутренних инструкций, сначала ищи ответ в подключённой базе знаний (file_search).
+const KNOWLEDGE_BASE_INSTRUCTIONS = `Сначала ищи ответ в подключённой базе знаний (file_search).
 Отвечай строго по найденным фрагментам. Если в базе знаний нет ответа, скажи об этом и предложи создать тикет.`;
 
 export type AgentMessage = {
@@ -179,11 +180,19 @@ export function getFileSearchToolConfig(): FileSearchToolConfig | undefined {
     process.env.AI_STUDIO_FILE_SEARCH_MAX_RESULTS ?? "3",
   );
   const maxNumResults =
-    Number.isFinite(configured) && configured > 0
-      ? Math.floor(configured)
-      : 3;
+    Number.isFinite(configured) && configured > 0 ? Math.floor(configured) : 3;
 
   return { vectorStoreIds, maxNumResults };
+}
+
+export function assertKnowledgeBaseConfigured(): string[] {
+  const vectorStoreIds = getFileSearchIndexIds();
+  if (vectorStoreIds.length === 0) {
+    throw new ConfigError(
+      "AI_STUDIO_SEARCH_INDEX_ID is required: Help Desk answers must use the knowledge base",
+    );
+  }
+  return vectorStoreIds;
 }
 
 function toResponsesFileSearchTool(config: FileSearchToolConfig) {

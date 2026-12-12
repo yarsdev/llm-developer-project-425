@@ -99,28 +99,31 @@ For local scripts outside Yandex Cloud, set `YDB_TOKEN` (`yc iam create-token`) 
 
 1. Reads unseen IMAP messages.
 2. Extracts sender email from `From`.
-3. Loads latest `HISTORY_LIMIT = 20` messages from YDB.
-4. Runs the two-level guardrail (`checkText`): regex prefilter first, then `yandexgpt-lite` (`safe | injection | off-topic`). Classifier errors/timeouts fail open to `safe`.
-5. Reads `SMTP_*` config up front (`getReplyConfig`). Messages are skipped (and marked seen) when the sender is the Help Desk mailbox itself, `mailer-daemon`/`postmaster`, or the mail is auto-submitted (`Auto-Submitted`, `Precedence: bulk|auto_reply|junk|list`).
-6. Derives message ids deterministically from the original `Message-ID` + role (`stableMessageId`), so retries UPSERT the same `(user_id, id)` rows instead of duplicating them.
-7. Inserts incoming user message before the main LLM call:
+3. Calls `assertKnowledgeBaseConfigured()`: the poller refuses to answer without `AI_STUDIO_SEARCH_INDEX_ID`, so every reply is grounded in the RAG knowledge base.
+4. Loads latest `HISTORY_LIMIT = 20` messages from YDB.
+5. Runs the two-level guardrail (`checkText`): regex prefilter first, then `yandexgpt-lite` (`safe | injection | off-topic`). Classifier errors/timeouts fail open to `safe`.
+6. Reads `SMTP_*` config up front (`getReplyConfig`). Messages are skipped (and marked seen) when the sender is the Help Desk mailbox itself, `mailer-daemon`/`postmaster`, or the mail is auto-submitted (`Auto-Submitted`, `Precedence: bulk|auto_reply|junk|list`).
+7. Derives message ids deterministically from the original `Message-ID` + role (`stableMessageId`), so retries UPSERT the same `(user_id, id)` rows instead of duplicating them.
+8. Inserts incoming user message before the main LLM call:
    - `role = "user"`
    - `ticket_id = NULL`
    - PII-masked text
    - `safety_label` = guardrail verdict
-8. For `injection`, logs `ALERT_INJECTION_BLOCKED` (`source=prefilter|llm`), inserts a fixed refusal as an `agent` message, sends the same refusal to the sender over SMTP, and does not call the main agent. No ticket is created. The email is marked `\Seen` only after the SMTP call succeeds.
-9. For `off-topic`, continues to the main agent and logs `ALERT_OFF_TOPIC` with `ticketId` (or `null`) after processing.
-10. For `safe` (including classifier fallback), calls Responses API with history:
+9. For `injection`, logs `ALERT_INJECTION_BLOCKED` (`source=prefilter|llm`), inserts a fixed refusal as an `agent` message, sends the same refusal to the sender over SMTP, and does not call the main agent. No ticket is created. The email is marked `\Seen` only after the SMTP call succeeds.
+10. For `off-topic`, continues to the main agent and logs `ALERT_OFF_TOPIC` with `ticketId` (or `null`) after processing.
+11. For `safe` (including classifier fallback), calls Responses API with history:
     - stored `agent` → `assistant`
     - current email is the last `user` message.
-11. Builds the reply text (`buildReplyText`): an empty model answer is replaced with a fallback, and `Номер заявки: <id>` is appended when the model omitted the id.
-12. Inserts the agent reply with the same text that is emailed:
+    - `file_search` is attached to the request and the KB instructions are appended.
+    - `logAgentResult()` prints `file_search_calls` so RAG usage is visible per message.
+12. Builds the reply text (`buildReplyText`): an empty model answer is replaced with a fallback, and `Номер заявки: <id>` is appended when the model omitted the id.
+13. Inserts the agent reply with the same text that is emailed:
     - `role = "agent"`
     - model from `getAgentModel()`
     - usage tokens and measured latency.
-13. If a `create-ticket` MCP call succeeded, extracts `ticket_id` and updates both messages by PK `(user_id, id)`.
-14. Sends the reply over SMTP (`sendReply`): `To` is the `From` address only, `Subject` is `Re: ...` without duplicate prefixes, `In-Reply-To`/`References` preserve the thread, `From` is `SMTP_FROM` → `HELPDESK_MAILBOX` → `SMTP_USER`, and `X-HelpDesk-Reply: 1` marks the mail to prevent loops.
-15. Marks the email `\Seen` only after insert, ticket attach, and SMTP send all succeed.
+14. If a `create-ticket` MCP call succeeded, extracts `ticket_id` and updates both messages by PK `(user_id, id)`.
+15. Sends the reply over SMTP (`sendReply`): `To` is the `From` address only, `Subject` is `Re: ...` without duplicate prefixes, `In-Reply-To`/`References` preserve the thread, `From` is `SMTP_FROM` → `HELPDESK_MAILBOX` → `SMTP_USER`, and `X-HelpDesk-Reply: 1` marks the mail to prevent loops.
+16. Marks the email `\Seen` only after insert, ticket attach, and SMTP send all succeed.
 
 SMTP env for the poller: `SMTP_HOST`, `SMTP_PORT` (default `465`), `SMTP_SECURE` (default `true` on 465), `SMTP_USER`, `SMTP_PASSWORD` (Lockbox `email-credentials`, key `password`), optional `SMTP_FROM` / `HELPDESK_MAILBOX`. Reply logs contain only message ids and `ticketId`, never the recipient or body.
 
