@@ -280,7 +280,9 @@ Agent instructions live in `src/ai_studio/agent.ts` (`DEFAULT_INSTRUCTIONS`).
 They describe:
 
 - use sender email from `От:` as `user_id`;
-- when to call `create-ticket`;
+- always search the knowledge base (`file_search`) first for IT/regulations questions;
+- answer from the found fragments and do **not** create a ticket when an answer exists;
+- call `create-ticket` only when the user explicitly asks for a ticket, or when the KB has no answer / self-help did not help and the user agrees to record the issue — never just because a problem was described;
 - when to call `list-my-tickets`;
 - never invent ticket IDs/statuses/data.
 

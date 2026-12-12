@@ -151,5 +151,9 @@ describe("callAgent", () => {
       true,
     );
     assert.match(String(requestBody.instructions), /file_search/);
+    assert.match(
+      String(requestBody.instructions),
+      /Не создавай тикет только потому/,
+    );
   });
 });

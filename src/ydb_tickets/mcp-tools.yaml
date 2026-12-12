@@ -1,5 +1,5 @@
 - name: create-ticket
-  description: "Создать тикет обращения в help desk"
+  description: "Создать тикет обращения в help desk. Вызывай только по явной просьбе пользователя или если ответа в базе знаний нет и пользователь согласен зафиксировать проблему."
   input_json_schema: '{"type":"object","properties":{"user_id":{"type":"string","description":"Идентификатор пользователя (email)"},"category":{"type":"string","enum":["bug","docs","feature","access"],"description":"Категория обращения"},"text":{"type":"string","description":"Текст обращения"}},"required":["user_id","category","text"]}'
   action:
     function_call:
